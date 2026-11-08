@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.asar
+*.exe
+*.lnk
+*.log
+*.seen
+support/ytm-extension.json
+support/ytm-status.json
+support/mr4-mode.json
+support/repair-last-error.txt
+support/pear-launch-*.json
+support/pear-gapless-notices/
+support/app-backups/
+support/staging/
+support/pear-original-shortcuts/
+support/pear-staged-shortcuts/

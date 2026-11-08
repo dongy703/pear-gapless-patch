@@ -1,0 +1,2 @@
+# The compatibility recipe checks this exact payload byte for byte.
+support/pear-gapless-renderer.js -text whitespace=cr-at-eol
