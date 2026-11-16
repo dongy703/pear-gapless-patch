@@ -8,6 +8,12 @@
       "mainSha256": "fd24d8f730b07bed260a2ac53c2caabe019f52734958dc3b1da242524018937d",
       "preloadSha256": "195b75f78178ceec9c70336fa4298e24e590bdec36341c53187813f1907ba19b",
       "rendererSha256": "e5e587ff6372969d82e6975e0196aa88bd3d7bb5399bb683668bcd85ba98e32d"
+    },
+    {
+      "mainPath": "dist/main/index.js",
+      "mainSha256": "8ae0a2c4b75e608d889a6f782bbd95e1c07b04bed66dd9f09d4d843c7203b62d",
+      "preloadSha256": "bcf48203f9e240735746a6d86554f36ad94c00b2538c9969dab83e6b6ada8ca0",
+      "rendererSha256": "75c4f0aa09698118820f618c34b2c03e5993e88fef25a9eb3330d19175ada799"
     }
   ]
 }
