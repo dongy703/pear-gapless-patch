@@ -1,16 +1,113 @@
-/* Local Pear queue gapless v1. WebM/Opus prefix and bounded native handoff. */
+/* Local Pear queue gapless v1. WebM/Opus prefix and waveform-aligned shared output. */
 ;(() => {
   'use strict';
   if (location.hostname !== 'music.youtube.com' || window.pearQueueGapless) return;
   const state = { active: false, last: { event: 'installed' }, attempts: 0, successes: 0, fallbacks: 0 };
   let cancelActive;
+  let output;
   window.pearQueueGapless = Object.freeze({
     status: () => ({ active: state.active, attempts: state.attempts, successes: state.successes,
-      fallbacks: state.fallbacks, endedEpoch: state.endedEpoch, ...state.last }),
-    stop: () => { clearInterval(launcher); cancelActive?.('disabled'); },
+      fallbacks: state.fallbacks, endedEpoch: state.endedEpoch, path: output ? 'shared' : 'native', ...state.last }),
+    stop: () => { clearInterval(launcher); cancelActive?.('disabled'); output?.release(); },
   });
+  function makeOutput(video, ctx) {
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+    const previous = Object.getOwnPropertyDescriptor(video, 'muted');
+    const captured = video.captureStream();
+    const master = ctx.createGain();
+    const delay = ctx.createDelay(1.1);
+    const gate = ctx.createGain();
+    const splitter = ctx.createChannelSplitter(2);
+    const merger = ctx.createChannelMerger(4);
+    delay.connect(gate).connect(master);
+    let logicalMute = video.muted, audioNode, track, target, released = false, mode;
+    const result = {
+      ctx, video, master, delay, gate, internalSeek: false,
+      setTrack(id) { target = id; },
+      refresh() {
+        if (released) return;
+        const audioTrack = captured.getAudioTracks().filter(t => t.readyState === 'live').at(-1);
+        if (audioTrack && audioTrack !== track) {
+          audioNode?.disconnect();
+          track = audioTrack;
+          audioNode = ctx.createMediaStreamSource(new MediaStream([track]));
+          audioNode.connect(delay);
+        }
+        result.update();
+      },
+      update() {
+        if (released) return;
+        master.gain.value = logicalMute ? 0 : video.volume;
+        const nextMode = window.mr4RearControl?.getMode();
+        if (nextMode === mode) return;
+        mode = nextMode;
+        master.disconnect();
+        splitter.disconnect();
+        merger.disconnect();
+        if (mode === 'Music' && ctx.destination.maxChannelCount >= 4) {
+          ctx.destination.channelCount = 4;
+          master.connect(splitter);
+          for (let i = 0; i < 4; i++) splitter.connect(merger, i % 2, i);
+          merger.connect(ctx.destination);
+        } else {
+          ctx.destination.channelCount = Math.min(2, ctx.destination.maxChannelCount);
+          master.connect(ctx.destination);
+        }
+      },
+      release() {
+        if (released) return;
+        released = true;
+        clearInterval(watch);
+        master.gain.value = 0;
+        for (const type of ['volumechange', 'seeking', 'pause']) video.removeEventListener(type, onControl);
+        if (previous) Object.defineProperty(video, 'muted', previous);
+        else delete video.muted;
+        descriptor.set.call(video, logicalMute);
+        for (const t of captured.getTracks()) t.stop();
+        void ctx.close().catch(() => {});
+        if (output === result) output = undefined;
+      },
+    };
+    function onControl(event) {
+      if (event.type === 'volumechange') {
+        if (!descriptor.get.call(video)) descriptor.set.call(video, true);
+        result.update();
+      } else if (event.type === 'seeking' && !result.internalSeek) {
+        cancelActive?.('manual seek');
+        result.release();
+      } else if (event.type === 'pause' && !video.ended && !state.active) {
+        result.release();
+      }
+    }
+    try {
+      Object.defineProperty(video, 'muted', {
+        configurable: true, get: () => logicalMute,
+        set: value => { logicalMute = Boolean(value); descriptor.set.call(video, true); },
+      });
+      descriptor.set.call(video, true);
+    } catch (error) {
+      for (const t of captured.getTracks()) t.stop();
+      master.disconnect();
+      throw error;
+    }
+    for (const type of ['volumechange', 'seeking', 'pause']) video.addEventListener(type, onControl);
+    const watch = setInterval(() => {
+      const p = document.querySelector('#movie_player');
+      if (p?.querySelector('video') !== video || p.classList.contains('ad-showing')) {
+        cancelActive?.('native player changed'); result.release(); return;
+      }
+      const id = p.getVideoData?.()?.video_id;
+      if (!state.active && id && target && id !== target) { result.release(); return; }
+      result.refresh();
+    }, 80);
+    result.refresh();
+    return result;
+  }
+
   let lastVideo, lastPosition = 0, attemptedNext;
   const launcher = setInterval(() => {
+    if (output && (output.video !== document.querySelector('#movie_player video') ||
+        output.ctx.state === 'closed')) output.release();
     if (state.active) return;
     const p = document.querySelector('#movie_player');
     const video = p?.querySelector('video');
@@ -52,20 +149,26 @@
   let decodedBytes = 0, decoding = false, retriedDecode = false;
   const parts = new Map();
   let seekAt, seekDone = false, terminal = false;
-  let rearMixer, rearSplitter, previousMode = null;
   let waveformHandoff = false, ownSeek = false, closing = false;
-  let stable = 0, lastRate = 1, nextUpdate = 0, fallbackDeadline;
-  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  let stable = 0, reference, sampleRate, stride, analysis;
+  let monitor, splitter, merger, mutedSink, bridgeGate, switchAt;
+  let lastAdjust = -Infinity, corrections = 0;
+  const events = [];
+  if (output && output.video !== video) output.release();
+  const usingOutput = !!output;
+  const ctx = output?.ctx ?? new AudioContext({ latencyHint: 'interactive' });
   void ctx.resume().catch(() => {});
   const hardwareMute = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
-  let priorMuteProperty, logicalMute, muteLocked = false;
+  let muteLocked = false;
   const readers = new Set();
   const xhrListeners = new Map();
   const decoded = new TextDecoder();
   const label = (id) => id === currentId ? 'current' : id === next.videoId ? 'next' : 'other';
   function add(event, data) {
     if (['ready', 'bridge-start', 'native-handoff', 'fallback', 'extension-response'].includes(event)) {
-      state.last = { event, ...data };
+      const item = { event, epoch: Date.now(), ...data };
+      events.push(item);
+      state.last = { ...item, events: events.slice(-7) };
       console.info('[Pear gapless]', event, data ?? '');
     }
   }
@@ -352,122 +455,138 @@
   };
 
   const eventNames = ['ended', 'pause', 'seeking'];
-  function restore() {
-    if (!muteLocked) return;
-    muteLocked = false;
-    video.playbackRate = 1;
-    if (priorMuteProperty) Object.defineProperty(video, 'muted', priorMuteProperty);
-    else delete video.muted;
-    hardwareMute.set.call(video, logicalMute);
+  function downsample(data) {
+    const result = new Float32Array(Math.floor(data.length / stride));
+    for (let i = 0; i < result.length; i++) {
+      let sum = 0;
+      for (let j = 0; j < stride; j++) sum += data[i * stride + j];
+      result[i] = sum / stride;
+    }
+    return result;
   }
 
-  function updateOutput() {
-    if (!gain) return;
-    gain.gain.value = logicalMute ? 0 : video.volume;
-    const mode = window.mr4RearControl?.getMode();
-    if (mode === previousMode) return;
-    previousMode = mode;
-    gain.disconnect();
-    rearSplitter?.disconnect();
-    rearMixer?.disconnect();
-    if (mode === 'Music' && ctx.destination.maxChannelCount >= 4) {
-      ctx.destination.channelCount = 4;
-      rearSplitter = ctx.createChannelSplitter(2);
-      rearMixer = ctx.createChannelMerger(4);
-      gain.connect(rearSplitter);
-      for (let ch = 0; ch < 4; ch++) rearSplitter.connect(rearMixer, ch % 2, ch);
-      rearMixer.connect(ctx.destination);
-    } else {
-      ctx.destination.channelCount = Math.min(2, ctx.destination.maxChannelCount);
-      gain.connect(ctx.destination);
+  function match(probe, near) {
+    let mean = 0, power = 0;
+    for (const value of probe) mean += value;
+    mean /= probe.length;
+    const centered = Float32Array.from(probe, value => value - mean);
+    for (const value of centered) power += value * value;
+    if (power < 0.00002) return;
+    const begin = Math.max(0, Math.floor((near - 0.9) * sampleRate));
+    const end = Math.min(reference.length - probe.length, Math.ceil((near + 0.9) * sampleRate));
+    let best = -1, at = -1;
+    function score(index) {
+      let sum = 0, squared = 0, dot = 0;
+      for (let j = 0; j < centered.length; j++) {
+        const value = reference[index + j];
+        sum += value; squared += value * value; dot += centered[j] * value;
+      }
+      const quality = dot / Math.sqrt(power * Math.max(1e-12, squared - sum * sum / probe.length));
+      if (quality > best) { best = quality; at = index; }
+    }
+    for (let index = begin; index <= end; index += 3) score(index);
+    if (at < 0) return;
+    const coarse = at;
+    for (let index = Math.max(begin, coarse - 2); index <= Math.min(end, coarse + 2); index++) score(index);
+    if (best >= 0.82) return { at, quality: best };
+  }
+
+  function compare({ inputBuffer }) {
+    if (terminal || closing || !output || video.paused || video.seeking || ctx.currentTime - lastAdjust < 0.3) return;
+    const near = ctx.currentTime - bridgeAt;
+    const a = match(downsample(inputBuffer.getChannelData(0)), near);
+    const b = match(downsample(inputBuffer.getChannelData(1)), near);
+    if (!a || !b) { stable = 0; return; }
+    const delta = (b.at - a.at) / sampleRate;
+    if (Math.abs(delta) < 0.0015) {
+      if (++stable < 16 || near < 3 || near + 0.22 >= clip.duration) return;
+      switchAt = ctx.currentTime + 0.075;
+      bridgeGate.gain.setValueAtTime(0, switchAt);
+      output.gate.gain.setValueAtTime(1, switchAt);
+      waveformHandoff = true;
+      closing = true;
+      state.successes++;
+      add('native-handoff', { differenceMs: Math.round(delta * 10000) / 10,
+        handoffEpoch: Date.now() + 75, quality: Math.round(Math.min(a.quality, b.quality) * 100) });
+      return;
+    }
+    stable = 0;
+    if (++corrections > 10) return;
+    const requestedDelay = output.delay.delayTime.value + delta;
+    if (requestedDelay >= 0 && requestedDelay < 1) {
+      output.delay.delayTime.value = requestedDelay;
+      lastAdjust = ctx.currentTime;
+    } else if (delta < 0 && near + 1 < clip.duration) {
+      output.internalSeek = true;
+      ownSeek = true;
+      seekAt = time();
+      seekDone = false;
+      output.delay.delayTime.value = 0;
+      video.currentTime += -delta + 0.38;
+      lastAdjust = ctx.currentTime + 0.15;
     }
   }
 
   function alignNative() {
-    if (closing || !muteLocked || video.paused || video.seeking || video.readyState < 3) return;
-    const position = ctx.currentTime - bridgeAt;
-    // On this Windows output, the direct path was about 43 ms ahead of the
-    // bridge at a nominally equal player position (measured by loopback).
-    const clockDifference = p.getCurrentTime() - position;
-    const difference = clockDifference + 0.043;
-    if (!Number.isFinite(difference)) return;
-    if (Math.abs(difference) <= 0.008 && (seekAt == null || seekDone)) {
-      if (lastRate !== 1) {
-        video.playbackRate = 1;
-        lastRate = 1;
-        stable = 0;
-        return;
-      }
-      if (++stable < 2) return;
-      waveformHandoff = true;
-      closing = true;
-      state.successes++;
-      add('native-handoff', { differenceMs: Math.round(clockDifference * 1000), handoffEpoch: Date.now() });
-      source.stop();
+    if (!output || closing || terminal || video.paused || video.seeking || video.readyState < 3) return;
+    const near = ctx.currentTime - bridgeAt;
+    // Drain the previous song's delayed tail before changing the native delay.
+    if (near < 0.1) return;
+    if (seekAt == null && near + 0.8 < clip.duration) {
+      output.internalSeek = true;
+      ownSeek = true;
+      seekAt = time();
+      output.delay.delayTime.value = 0;
+      video.currentTime += near - p.getCurrentTime() + 0.38;
       return;
     }
-    stable = 0;
-    if (seekAt == null && position + 0.65 < clip.duration) {
-      seekAt = time();
-      ownSeek = true;
-      video.currentTime += -difference + 0.11;
-    } else if (seekDone && time() >= nextUpdate) {
-      const rate = Math.max(0.76, Math.min(1.24, 1 - 1.9 * difference));
-      if (Math.abs(lastRate - rate) >= 0.004) {
-        lastRate = rate;
-        video.playbackRate = rate;
-      }
-      nextUpdate = time() + 90;
-    }
+    if (monitor || (!seekDone && time() - seekAt <= 600)) return;
+    output.refresh();
+    splitter = ctx.createChannelSplitter(2);
+    const nativeSplitter = ctx.createChannelSplitter(2);
+    merger = ctx.createChannelMerger(2);
+    source.connect(splitter).connect(merger, 0, 0);
+    output.delay.connect(nativeSplitter).connect(merger, 0, 1);
+    monitor = ctx.createScriptProcessor(2048, 2, 1);
+    mutedSink = ctx.createGain();
+    mutedSink.gain.value = 0;
+    merger.connect(monitor).connect(mutedSink).connect(ctx.destination);
+    monitor.onaudioprocess = compare;
+    analysis = { nativeSplitter };
   }
 
   function startBridge() {
     const nextStillQueued = (queue?.getItems?.() ?? [])[index + 1];
     const queuedId = (nextStillQueued?.playlistPanelVideoRenderer ??
       nextStillQueued?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer)?.videoId;
-    if (source || terminal || !clip || clip.duration < 6 || ctx.state !== 'running' ||
+    if (source || terminal || !clip || clip.duration < 7 || ctx.state !== 'running' ||
         !hardwareMute?.get || !hardwareMute?.set || video.muted || adSeen || preloadAd || queuedId !== next.videoId) {
       add('bridge-skipped', { decoded: clip?.duration ?? 0, context: ctx.state, preloadAd });
       return;
     }
-    gain = ctx.createGain();
+    if (!output) {
+      output = makeOutput(video, ctx);
+    }
+    output.setTrack(next.videoId);
+    gain = output.master;
     source = ctx.createBufferSource();
     source.buffer = clip;
-    source.playbackRate.value = video.playbackRate;
-    source.connect(gain);
+    source.playbackRate.value = 1;
+    bridgeGate = ctx.createGain();
+    source.connect(bridgeGate).connect(gain);
+    stride = Math.max(1, Math.round(clip.sampleRate / 6000));
+    sampleRate = ctx.sampleRate / stride;
+    reference = downsample(clip.getChannelData(0));
+    const tail = usingOutput ? output.delay.delayTime.value : 0;
+    bridgeAt = ctx.currentTime + tail;
+    output.gate.gain.cancelScheduledValues(ctx.currentTime);
+    output.gate.gain.setValueAtTime(0, bridgeAt);
     source.onended = () => {
-      if (terminal) return;
-      if (waveformHandoff) { stop('aligned direct playback'); return; }
-      if (label(p.getVideoData?.()?.video_id) === 'next' && Number.isFinite(video.currentTime)) {
-        // Once the prefix has been heard, avoid restarting it if native playback was late.
-        const advance = clip.duration - p.getCurrentTime();
-        if (advance > 0.035) {
-          ownSeek = true;
-          fallbackDeadline = time() + 900;
-          try { video.currentTime += advance; return; } catch {}
-        }
-      }
-      stop('native playback did not align');
+      if (!terminal && !waveformHandoff) stop('prefix exhausted before waveform match');
     };
-    priorMuteProperty = Object.getOwnPropertyDescriptor(video, 'muted');
-    logicalMute = video.muted;
-    try {
-      Object.defineProperty(video, 'muted', {
-        configurable: true,
-        get: () => logicalMute,
-        set: (value) => { logicalMute = Boolean(value); hardwareMute.set.call(video, true); },
-      });
-      muteLocked = true;
-      hardwareMute.set.call(video, true);
-    } catch {
-      add('waveform-mute-lock-failed');
-      source = null;
-      return;
-    }
-    updateOutput();
-    bridgeAt = ctx.currentTime;
+    muteLocked = true;
     source.start(bridgeAt);
-    state.endedEpoch = Date.now();
+    state.endedEpoch = Date.now() + Math.round(tail * 1000);
     add('bridge-start', { seconds: clip.duration });
   }
 
@@ -485,26 +604,29 @@
   const onSeeked = () => {
     if (seekAt != null) seekDone = true;
     ownSeek = false;
-    if (fallbackDeadline != null) stop('late native seek');
+    if (output) output.internalSeek = false;
   };
-  const onVolume = () => {
-    if (muteLocked && !hardwareMute.get.call(video) && !terminal && !adSeen) hardwareMute.set.call(video, true);
-    if (gain) gain.gain.value = logicalMute ? 0 : video.volume;
-  };
+  const onVolume = () => { output?.update(); };
 
   function stop(reason) {
     if (terminal) return;
     terminal = true;
     if (!waveformHandoff) { state.fallbacks++; add('fallback', { reason }); }
-    if (gain) gain.gain.value = 0;
+
     try { source?.stop(); } catch {}
-    restore();
+    if (!waveformHandoff && output) output.release();
     continuationController?.abort();
     clearInterval(timer);
     for (const name of eventNames) video.removeEventListener(name, onMedia);
     video.removeEventListener('seeked', onSeeked);
     video.removeEventListener('volumechange', onVolume);
-    void ctx.close().catch(() => {});
+    if (monitor) monitor.onaudioprocess = null;
+    try {
+      source?.disconnect(); monitor?.disconnect(); splitter?.disconnect(); merger?.disconnect(); mutedSink?.disconnect();
+      if (analysis && output) output.delay.disconnect(analysis.nativeSplitter);
+      analysis?.nativeSplitter.disconnect();
+    } catch {}
+    if (!output || output.ctx !== ctx) void ctx.close().catch(() => {});
     first = null;
     clip = null;
     parts.clear();
@@ -528,8 +650,13 @@
     const remaining = p.getDuration() - p.getCurrentTime();
     adSeen ||= p.classList.contains('ad-showing');
     if (track === 'next' && boundary == null) boundary = time();
-    if (adSeen || p.querySelector('video') !== video) { stop('native player changed'); return; }
-    if (track === 'other' && p.getVideoData?.()?.video_id) { stop('queue changed'); return; }
+    if (adSeen || p.querySelector('video') !== video) { stop('native player changed'); output?.release(); return; }
+    if (output) output.refresh();
+    if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
+      stop('waveform transition complete');
+      return;
+    }
+    if (track === 'other' && p.getVideoData?.()?.video_id) { stop('queue changed'); output?.release(); return; }
     if (!ended && track === 'current' && time() >= nextQueueCheck) {
       nextQueueCheck = time() + 200;
       const activeQueue = (queue?.getItems?.() ?? [])[index + 1];
@@ -537,9 +664,9 @@
         activeQueue?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer)?.videoId;
       if (actualNext !== next.videoId) { stop('next item changed'); return; }
     }
-    if (fallbackDeadline != null && time() >= fallbackDeadline) { stop('late native seek timed out'); return; }
+
     if (muteLocked && ctx.state !== 'running') { stop('audio context stopped'); return; }
-    if (muteLocked && !closing && fallbackDeadline == null && track === 'next') alignNative();
+    if (muteLocked && !closing && track === 'next') alignNative();
     if (preload == null && track === 'current' && remaining > 10 && remaining <= 42) {
       const endpoint = next.navigationEndpoint?.watchEndpoint;
       const vars = { video_id: next.videoId, start: 0, external_list: true };
