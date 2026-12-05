@@ -1,4 +1,4 @@
-/* Local Pear queue gapless v1. WebM/Opus prefix and waveform-aligned shared output. */
+/* Local Pear queue gapless v1. WebM/Opus prefix and waveform-aligned native audio graph. */
 ;(() => {
   'use strict';
   if (location.hostname !== 'music.youtube.com' || window.pearQueueGapless) return;
@@ -7,88 +7,72 @@
   let output;
   window.pearQueueGapless = Object.freeze({
     status: () => ({ active: state.active, attempts: state.attempts, successes: state.successes,
-      fallbacks: state.fallbacks, endedEpoch: state.endedEpoch, path: output ? 'shared' : 'native', ...state.last }),
+      fallbacks: state.fallbacks, endedEpoch: state.endedEpoch, path: output ? 'native-graph' : 'native', ...state.last }),
     stop: () => { clearInterval(launcher); cancelActive?.('disabled'); output?.release(); },
   });
+  // Register before Pear creates its MediaElementAudioSourceNode. Every original
+  // front/rear/plugin connection is forwarded through the same native-context bus.
+  const nativeGraphs = new WeakMap();
+  for (const prototype of new Set([window.AudioContext?.prototype, window.webkitAudioContext?.prototype])) {
+    if (!prototype || typeof prototype.createMediaElementSource !== 'function') continue;
+    const create = prototype.createMediaElementSource;
+    prototype.createMediaElementSource = function (element) {
+      const node = Reflect.apply(create, this, arguments);
+      if (element?.tagName !== 'VIDEO' || !Object.isExtensible(node)) return node;
+      const connect = node.connect, disconnect = node.disconnect;
+      let delay, gate, bus;
+      try {
+        delay = this.createDelay(1.1);
+        gate = this.createGain();
+        bus = this.createGain();
+        Reflect.apply(connect, node, [delay]);
+        delay.connect(gate).connect(bus);
+        Object.defineProperties(node, {
+          connect: { configurable: true, writable: true,
+            value: function () { return Reflect.apply(bus.connect, bus, arguments); } },
+          disconnect: { configurable: true, writable: true,
+            value: function () { return Reflect.apply(bus.disconnect, bus, arguments); } },
+        });
+        nativeGraphs.set(element, { ctx: this, node, delay, gate, bus });
+      } catch {
+        delete node.connect;
+        delete node.disconnect;
+        try { if (delay) Reflect.apply(disconnect, node, [delay]); } catch {}
+        try { delay?.disconnect(); gate?.disconnect(); bus?.disconnect(); } catch {}
+      }
+      return node;
+    };
+  }
+
   function makeOutput(video, ctx) {
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
-    const previous = Object.getOwnPropertyDescriptor(video, 'muted');
-    const captured = video.captureStream();
+    const graph = nativeGraphs.get(video);
+    if (!graph || graph.ctx !== ctx || ctx.state === 'closed') throw Error('Native audio graph unavailable');
     const master = ctx.createGain();
-    const delay = ctx.createDelay(1.1);
-    const gate = ctx.createGain();
-    const splitter = ctx.createChannelSplitter(2);
-    const merger = ctx.createChannelMerger(4);
-    delay.connect(gate).connect(master);
-    let logicalMute = video.muted, audioNode, track, target, released = false, mode;
+    master.connect(graph.bus);
+    let released = false, target;
     const result = {
-      ctx, video, master, delay, gate, internalSeek: false,
+      ctx, video, master, delay: graph.delay, gate: graph.gate, internalSeek: false,
       setTrack(id) { target = id; },
-      refresh() {
-        if (released) return;
-        const audioTrack = captured.getAudioTracks().filter(t => t.readyState === 'live').at(-1);
-        if (audioTrack && audioTrack !== track) {
-          audioNode?.disconnect();
-          track = audioTrack;
-          audioNode = ctx.createMediaStreamSource(new MediaStream([track]));
-          audioNode.connect(delay);
-        }
-        result.update();
-      },
-      update() {
-        if (released) return;
-        master.gain.value = logicalMute ? 0 : video.volume;
-        const nextMode = window.mr4RearControl?.getMode();
-        if (nextMode === mode) return;
-        mode = nextMode;
-        master.disconnect();
-        splitter.disconnect();
-        merger.disconnect();
-        if (mode === 'Music' && ctx.destination.maxChannelCount >= 4) {
-          ctx.destination.channelCount = 4;
-          master.connect(splitter);
-          for (let i = 0; i < 4; i++) splitter.connect(merger, i % 2, i);
-          merger.connect(ctx.destination);
-        } else {
-          ctx.destination.channelCount = Math.min(2, ctx.destination.maxChannelCount);
-          master.connect(ctx.destination);
-        }
-      },
+      refresh() { result.update(); },
+      update() { if (!released) master.gain.value = video.muted ? 0 : video.volume; },
       release() {
         if (released) return;
         released = true;
         clearInterval(watch);
         master.gain.value = 0;
+        master.disconnect();
+        graph.gate.gain.cancelScheduledValues(ctx.currentTime);
+        graph.gate.gain.setValueAtTime(1, ctx.currentTime);
+        graph.delay.delayTime.value = 0;
         for (const type of ['volumechange', 'seeking', 'pause']) video.removeEventListener(type, onControl);
-        if (previous) Object.defineProperty(video, 'muted', previous);
-        else delete video.muted;
-        descriptor.set.call(video, logicalMute);
-        for (const t of captured.getTracks()) t.stop();
-        void ctx.close().catch(() => {});
         if (output === result) output = undefined;
       },
     };
     function onControl(event) {
-      if (event.type === 'volumechange') {
-        if (!descriptor.get.call(video)) descriptor.set.call(video, true);
-        result.update();
-      } else if (event.type === 'seeking' && !result.internalSeek) {
-        cancelActive?.('manual seek');
-        result.release();
-      } else if (event.type === 'pause' && !video.ended && !state.active) {
-        result.release();
-      }
-    }
-    try {
-      Object.defineProperty(video, 'muted', {
-        configurable: true, get: () => logicalMute,
-        set: value => { logicalMute = Boolean(value); descriptor.set.call(video, true); },
-      });
-      descriptor.set.call(video, true);
-    } catch (error) {
-      for (const t of captured.getTracks()) t.stop();
-      master.disconnect();
-      throw error;
+      if (event.type === 'volumechange') result.update();
+      else if (event.type === 'seeking' && !result.internalSeek) {
+        cancelActive?.('manual seek'); result.release();
+      } else if (event.type === 'pause' && !video.ended && !state.active) result.release();
     }
     for (const type of ['volumechange', 'seeking', 'pause']) video.addEventListener(type, onControl);
     const watch = setInterval(() => {
@@ -118,6 +102,7 @@
     lastPosition = position;
     if (!info?.video_id || !video || video.paused || video.muted || video.playbackRate !== 1 ||
         typeof p.preloadVideoByPlayerVars !== 'function' || p.classList.contains('ad-showing')) return;
+    if (!nativeGraphs.has(video)) return;
     const remaining = p.getDuration?.() - position;
     if (!(remaining > 10 && remaining <= 44)) return;
     const queue = document.querySelector('#queue')?.queue;
@@ -156,7 +141,7 @@
   const events = [];
   if (output && output.video !== video) output.release();
   const usingOutput = !!output;
-  const ctx = output?.ctx ?? new AudioContext({ latencyHint: 'interactive' });
+  const ctx = nativeGraphs.get(video).ctx;
   void ctx.resume().catch(() => {});
   const hardwareMute = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
   let muteLocked = false;
@@ -499,7 +484,7 @@
     if (!a || !b) { stable = 0; return; }
     const delta = (b.at - a.at) / sampleRate;
     if (Math.abs(delta) < 0.0015) {
-      if (++stable < 16 || near < 3 || near + 0.22 >= clip.duration) return;
+      if (++stable < 24 || near < 5 || near + 0.22 >= clip.duration) return;
       switchAt = ctx.currentTime + 0.075;
       bridgeGate.gain.setValueAtTime(0, switchAt);
       output.gate.gain.setValueAtTime(1, switchAt);
@@ -622,11 +607,11 @@
     video.removeEventListener('volumechange', onVolume);
     if (monitor) monitor.onaudioprocess = null;
     try {
-      source?.disconnect(); monitor?.disconnect(); splitter?.disconnect(); merger?.disconnect(); mutedSink?.disconnect();
+      source?.disconnect(); bridgeGate?.disconnect(); monitor?.disconnect(); splitter?.disconnect(); merger?.disconnect(); mutedSink?.disconnect();
       if (analysis && output) output.delay.disconnect(analysis.nativeSplitter);
       analysis?.nativeSplitter.disconnect();
     } catch {}
-    if (!output || output.ctx !== ctx) void ctx.close().catch(() => {});
+    // Pear owns this AudioContext; never close it during patch cleanup.
     first = null;
     clip = null;
     parts.clear();

@@ -24,7 +24,7 @@ function fixture() {
       gate: { gain: { setValueAtTime: (value, when) => scheduled.push(['native', value, when]) } },
     },
     video: { paused: false, seeking: false },
-    ctx: { currentTime: 4.05 },
+    ctx: { currentTime: 6.4 },
     bridgeAt: 0, lastAdjust: -Infinity, stable: 0, stride: 1, corrections: 0,
     reference, sampleRate, clip: { duration: 8 }, waveformHandoff: false,
     state: { successes: 0 }, Date,
@@ -34,7 +34,7 @@ function fixture() {
   vm.createContext(sandbox);
   vm.runInContext(align, sandbox);
   function block(nativeOffset) {
-    const begin = 4 * sampleRate;
+    const begin = Math.floor(sandbox.ctx.currentTime) * sampleRate;
     const a = reference.slice(begin, begin + 256);
     const b = reference.slice(begin + nativeOffset, begin + nativeOffset + 256);
     sandbox.compare({ inputBuffer: { getChannelData: channel => channel === 0 ? a : b } });
@@ -45,13 +45,17 @@ const same = fixture();
 same.block(0);
 same.block(0);
 assert.equal(same.scheduled.length, 0);
-for (let i = 0; i < 13; i++) same.block(0);
+for (let i = 0; i < 21; i++) same.block(0);
 assert.equal(same.scheduled.length, 0);
 same.block(0);
 assert.deepEqual(same.scheduled.map(x => x.slice(0, 2)), [['bridge', 0], ['native', 1]]);
 assert.equal(same.scheduled[0][2], same.scheduled[1][2]);
 assert.equal(same.sandbox.state.successes, 1);
 assert.equal(same.report[0].differenceMs, 0);
+const early = fixture();
+early.sandbox.ctx.currentTime=4.05;
+for(let i=0;i<24;i++)early.block(0);
+assert.equal(early.scheduled.length,0);
 const ahead = fixture();
 ahead.block(60);
 assert.equal(ahead.scheduled.length, 0);
@@ -67,4 +71,4 @@ tail.sandbox.video.readyState = 4;
 tail.sandbox.video.currentTime = 0;
 tail.sandbox.alignNative();
 assert.equal(tail.sandbox.video.currentTime,0);
-console.log('Same-sample switch after sixteen matches, measured delay correction and silence rejection passed.');
+console.log('Same-sample switch after twenty-four matches, measured delay correction and silence rejection passed.');

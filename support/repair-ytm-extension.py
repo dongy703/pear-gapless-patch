@@ -139,7 +139,7 @@ def prepare(archive, support, executable):
         RENDERER: (support / 'ytm-rear-renderer.js').read_bytes() + b'\n' + renderer,
     }
     if gapless is not None:
-        updated_entries[RENDERER] += b'\n' + gapless
+        updated_entries[RENDERER] = gapless + b'\n' + updated_entries[RENDERER]
     for name, updated in updated_entries.items():
         item = entry(header, name)
         item['offset'], item['size'] = str(len(body)), len(updated)
