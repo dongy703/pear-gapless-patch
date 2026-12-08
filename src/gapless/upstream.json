@@ -1,0 +1,83 @@
+{
+  "repository": "pear-devs/pear-desktop",
+  "pullRequest": 4878,
+  "commit": "00b1bbe98461b041b1337ea01785c5e4d3962fb0",
+  "files": [
+    {
+      "source": "src/plugins/gapless-playback/audio-graph.ts",
+      "sourceSha256": "9de2a70fe77a540baea67558813246d58b3c46d514f5f3221c9ed6ff4d2decb6",
+      "destination": "src/gapless/audio-graph.mjs",
+      "sha256": "fb09e11403fab0039246f97ba7da9a919304f3c29c021bf1f75f23883807c787"
+    },
+    {
+      "source": "src/plugins/gapless-playback/ump.ts",
+      "sourceSha256": "17000e36ec79e9e00a5a660d4f56156e081e36312984ff8207cf3fc9ba15b04a",
+      "destination": "src/gapless/ump.mjs",
+      "sha256": "a104070bd591c06bdfa4dba92136cf349f575474bd1b781aa41cbd2d5fe2f357"
+    },
+    {
+      "source": "src/plugins/gapless-playback/waveform.ts",
+      "sourceSha256": "be9be6255387caaca49624b05bee336e92a3b2734a13f1a9d6d8cba1fc47055b",
+      "destination": "src/gapless/waveform.mjs",
+      "sha256": "882ce96a7b3fba552892f7737bd69c73803950bac084ce27b0cce1c5e9858c80"
+    },
+    {
+      "source": "src/plugins/gapless-playback/stream.ts",
+      "sourceSha256": "0d0a64e7678ffa205fcf330fa9164af332566dd2ec2e840e59131b0ef22748e6",
+      "destination": "src/gapless/stream.mjs",
+      "sha256": "9a926a840b7814d60a74b0dad54946f9f6c261d2e73bacb6ea5b8118a071abe6"
+    },
+    {
+      "source": "src/plugins/gapless-playback/controller.ts",
+      "sourceSha256": "199f5cbad4417372e9e319eaf665e8021be90c3c7c7647a9786e0a184272a723",
+      "destination": "src/gapless/controller.mjs",
+      "sha256": "6f0911bc2b913a000046959ccf905297ba2c38d5bf6b30b049052cc440909157"
+    },
+    {
+      "source": "tests/fixtures/gapless-ump.ts",
+      "sourceSha256": "81026707dbee40e2d4a3205460be16b4232d4120749aa239a6f24a1054558d6a",
+      "destination": "tests/fixtures/gapless-ump.mjs",
+      "sha256": "3632896917b287784dcecdaebc3aca3851318dd8ea94662c9678977af865e81e"
+    },
+    {
+      "source": "tests/fixtures/gapless-audio.ts",
+      "sourceSha256": "0e8565ec154a1b1ae3ff4bdf5c15e8f44920f459ca7a310ce77aff67caa7662a",
+      "destination": "tests/fixtures/gapless-audio.mjs",
+      "sha256": "4b7fbb0e71bf5d9ebed07f919e317728317f314f66b45c769a11c9282a6a06e2"
+    },
+    {
+      "source": "tests/fixtures/gapless-regression.ts",
+      "sourceSha256": "1d7b2188066ff2719d456ad5095532aa0cbb424017f8ce199e835e6f36d8db51",
+      "destination": "tests/fixtures/gapless-regression.mjs",
+      "sha256": "5d20b24f5a70d720952c968a71bb3731ba8629575a03258cf47e6602f619c24c"
+    },
+    {
+      "source": "tests/fixtures/gapless-cleanup.ts",
+      "sourceSha256": "7b51f4380e2aa8c30542ca5ab6d04ad4bba1829b52c3200770c067097b04874b",
+      "destination": "tests/fixtures/gapless-cleanup.mjs",
+      "sha256": "950eee4352fcf9771369c4280900cdd1d5a657a2944f410c97ec1fb5322fcdda"
+    },
+    {
+      "source": "tests/gapless.unit.test.ts",
+      "sourceSha256": "4d6c94cbe3a70b2e89a3cfaf222224f63f5595867483421156cbac794f86591f",
+      "destination": "tests/gapless.unit.test.mjs",
+      "sha256": "8c4015c76575f5effe16f72b7bb2fd4a2bfe54ee1b8e6514a24e2bbf7680b3cf",
+      "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
+    },
+    {
+      "source": "tests/gapless.regression.test.ts",
+      "sourceSha256": "774d719f54798d2829b54f3fa13ea582bb615bb2104f7f7386ad4c0e8388101a",
+      "destination": "tests/gapless.regression.test.mjs",
+      "sha256": "fd4496e7cb62470e6158fe2bac4650953d6e5de3d56fff9317569db2de0a6289",
+      "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
+    },
+    {
+      "source": "tests/gapless.electron.test.ts",
+      "sourceSha256": "1cf44abdb1562f4d1909965045b95daaf0441bfe3e0fe6d469c9d2bd755e47e6",
+      "destination": "tests/gapless.electron.test.mjs",
+      "sha256": "acee0c00760ac1868cb49b8c8c5969bc72edeb1662c1a2af08272f1ff185d39c",
+      "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
+    }
+  ],
+  "sidebarSha256": "589cad470198862cecc4f0bd3cb5917209f88228885e32b8fc665f23822518d7"
+}

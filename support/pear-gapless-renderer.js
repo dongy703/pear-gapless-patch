@@ -1,671 +1,1131 @@
-/* Local Pear queue gapless v1. WebM/Opus prefix and waveform-aligned native audio graph. */
+/* Local Pear queue gapless v1. Reviewed PR #4878 engine; native audio graph. */
 ;(() => {
-  'use strict';
-  if (location.hostname !== 'music.youtube.com' || window.pearQueueGapless) return;
-  const state = { active: false, last: { event: 'installed' }, attempts: 0, successes: 0, fallbacks: 0 };
-  let cancelActive;
-  let output;
-  window.pearQueueGapless = Object.freeze({
-    status: () => ({ active: state.active, attempts: state.attempts, successes: state.successes,
-      fallbacks: state.fallbacks, endedEpoch: state.endedEpoch, path: output ? 'native-graph' : 'native', ...state.last }),
-    stop: () => { clearInterval(launcher); cancelActive?.('disabled'); output?.release(); },
+'use strict';
+if (location.hostname !== 'music.youtube.com' || window.pearQueueGapless) return;
+// Reviewed module: audio-graph
+// Called synchronously before Pear/plugins connect the source. Keep the original
+// source identity and all connection overloads, but mix the prefix into the same
+// downstream graph (including other audio plugins). Never create/close a context.
+function prepareNativeGraph(context, source) {
+	const connect = source.connect.bind(source), disconnect = source.disconnect.bind(source);
+	const priorConnect = Object.getOwnPropertyDescriptor(source, "connect");
+	const priorDisconnect = Object.getOwnPropertyDescriptor(source, "disconnect");
+	const delay = context.createDelay(1.1);
+	const gate = context.createGain();
+	const bus = context.createGain();
+	const connectBus = bus.connect.bind(bus);
+	const disconnectBus = bus.disconnect.bind(bus);
+	try {
+		Reflect.apply(connect, source, [delay]);
+		delay.connect(gate).connect(bus);
+		Object.defineProperties(source, {
+			connect: {
+				configurable: true,
+				writable: true,
+				value: (...args) => Reflect.apply(connectBus, bus, args)
+			},
+			disconnect: {
+				configurable: true,
+				writable: true,
+				value: (...args) => {
+					Reflect.apply(disconnectBus, bus, args);
+				}
+			}
+		});
+	} catch (error) {
+		if (priorConnect) Object.defineProperty(source, "connect", priorConnect);
+		else delete source.connect;
+		if (priorDisconnect) Object.defineProperty(source, "disconnect", priorDisconnect);
+		else delete source.disconnect;
+		try {
+			Reflect.apply(disconnect, source, [delay]);
+		} catch {}
+		delay.disconnect();
+		gate.disconnect();
+		bus.disconnect();
+		throw error;
+	}
+	return {
+		context,
+		delay,
+		gate,
+		bus
+	};
+}
+function resetNativeGraph(graph) {
+	graph.gate.gain.cancelScheduledValues(graph.context.currentTime);
+	graph.gate.gain.setValueAtTime(1, graph.context.currentTime);
+	graph.delay.delayTime.value = 0;
+}
+
+// Reviewed module: ump
+// Only the active player's supported WebM/Opus preload is observed. Unknown
+// response formats are left to YouTube Music's normal playback path.
+const MAX_PREFIX_BYTES = 36e4;
+function uint(bytes, at, ump) {
+	if (at >= bytes.length) return null;
+	const first = bytes[at];
+	if (ump) {
+		const n = first < 128 ? 1 : first < 192 ? 2 : first < 224 ? 3 : first < 240 ? 4 : 5;
+		if (at + n > bytes.length) return null;
+		if (n === 1) return [first, at + 1];
+		if (n === 5) {
+			return [new DataView(bytes.buffer, bytes.byteOffset + at + 1, 4).getUint32(0, true), at + n];
+		}
+		const shift = 8 - n;
+		let value = first & (1 << shift) - 1;
+		for (let i = 1; i < n; i++) {
+			const extraShift = 8 * (i - 1);
+			const weight = 2 ** (shift + extraShift);
+			value += bytes[at + i] * weight;
+		}
+		return [value, at + n];
+	}
+	let value = 0;
+	for (let i = 0; i < 10 && at + i < bytes.length; i++) {
+		const byte = bytes[at + i];
+		const weight = 2 ** (7 * i);
+		value += (byte & 127) * weight;
+		if (byte < 128) return [value, at + i + 1];
+	}
+	return null;
+}
+function proto(bytes) {
+	const fields = new Map();
+	let at = 0;
+	while (at < bytes.length) {
+		const tag = uint(bytes, at, false);
+		if (!tag) break;
+		const [key, offset] = tag;
+		at = offset;
+		const wire = key & 7;
+		if (wire === 0 || wire === 2) {
+			const data = uint(bytes, at, false);
+			if (!data) break;
+			const [size, start] = data;
+			at = start + (wire === 2 ? size : 0);
+			if (at > bytes.length) break;
+			fields.set(key >> 3, wire === 2 ? bytes.subarray(start, at) : size);
+		} else if (wire === 1 || wire === 5) {
+			at += wire === 1 ? 8 : 4;
+		} else break;
+	}
+	return fields;
+}
+class UmpParser {
+	headers = new Map();
+	decoder = new TextDecoder();
+	field = new Uint8Array(5);
+	fieldBytes = 0;
+	type;
+	length;
+	remaining = 0;
+	payload;
+	payloadAt = 0;
+	headerId;
+	media;
+	videoId;
+	onRange;
+	constructor(videoId, onRange) {
+		this.videoId = videoId;
+		this.onRange = onRange;
+	}
+	acceptHeader(bytes) {
+		const fields = proto(bytes);
+		const id = fields.get(2), format = fields.get(13);
+		const itag = fields.get(3) ?? (format instanceof Uint8Array ? proto(format).get(1) : undefined);
+		const headerId = fields.get(1), byteStart = fields.get(6);
+		if (typeof headerId === "number") this.headers.delete(headerId);
+		if (typeof itag !== "number" || ![
+			249,
+			250,
+			251
+		].includes(itag) || !(id instanceof Uint8Array) || this.decoder.decode(id) !== this.videoId || typeof headerId !== "number" || typeof byteStart !== "number" || !Number.isSafeInteger(byteStart) || byteStart < 0 || byteStart > MAX_PREFIX_BYTES) return;
+		if (this.headers.size >= 64) throw new Error("Too many preload headers");
+		this.headers.set(headerId, {
+			itag,
+			byteStart,
+			chunks: [],
+			size: 0
+		});
+	}
+	begin(size) {
+		this.length = size;
+		this.remaining = size;
+		this.payloadAt = 0;
+		this.headerId = undefined;
+		this.media = undefined;
+		this.payload = undefined;
+		if (this.type === 20) {
+			// Metadata is small. An unparsed oversized header could reuse an old ID.
+			if (size > 64 * 1024) this.headers.clear();
+			else this.payload = new Uint8Array(size);
+		}
+	}
+	selectMedia(id) {
+		const header = this.headers.get(id), size = this.length - 1;
+		if (!header || size <= 0) return;
+		if (header.size + size > MAX_PREFIX_BYTES || header.byteStart + header.size + size > MAX_PREFIX_BYTES || header.chunks.length >= 256) {
+			// A dropped middle payload must invalidate the whole contiguous range.
+			this.headers.delete(id);
+			return;
+		}
+		this.media = header;
+		this.payload = new Uint8Array(size);
+	}
+	finish() {
+		if (this.type === 20 && this.payload) this.acceptHeader(this.payload);
+		else if (this.type === 21 && this.media && this.payload) {
+			this.media.chunks.push(this.payload);
+			this.media.size += this.payload.length;
+		} else if (this.type === 22 && this.headerId !== undefined) {
+			const header = this.headers.get(this.headerId);
+			this.headers.delete(this.headerId);
+			if (header?.size) this.onRange(header);
+		}
+		this.type = undefined;
+		this.length = undefined;
+		this.payload = undefined;
+		this.media = undefined;
+	}
+	feed(chunk) {
+		if (chunk.length > 12 * 1024 * 1024) throw new Error("Preload capture limit");
+		let at = 0;
+		while (at < chunk.length) {
+			if (this.type === undefined || this.length === undefined) {
+				this.field[this.fieldBytes++] = chunk[at++];
+				const value = uint(this.field.subarray(0, this.fieldBytes), 0, true);
+				if (!value) continue;
+				this.fieldBytes = 0;
+				if (this.type === undefined) this.type = value[0];
+				else {
+					this.begin(value[0]);
+					if (!this.remaining) this.finish();
+				}
+				continue;
+			}
+			if ((this.type === 21 || this.type === 22) && this.headerId === undefined) {
+				this.headerId = chunk[at++];
+				this.remaining--;
+				if (this.type === 21) this.selectMedia(this.headerId);
+				if (!this.remaining) {
+					this.finish();
+					continue;
+				}
+			}
+			const count = Math.min(this.remaining, chunk.length - at);
+			if (this.payload) {
+				this.payload.set(chunk.subarray(at, at + count), this.payloadAt);
+				this.payloadAt += count;
+			}
+			at += count;
+			this.remaining -= count;
+			if (!this.remaining) this.finish();
+		}
+	}
+}
+
+// Reviewed module: waveform
+function downsample(data, stride) {
+	const result = new Float32Array(Math.floor(data.length / stride));
+	for (let i = 0; i < result.length; i++) {
+		let sum = 0;
+		const start = i * stride;
+		for (let j = 0; j < stride; j++) sum += data[start + j];
+		result[i] = sum / stride;
+	}
+	return result;
+}
+// Correlate actual audio rather than assuming two media clocks agree after a
+// seek. A low-energy or ambiguous window cannot authorize a handoff.
+function matchWaveform(reference, probe, near, sampleRate) {
+	if (!probe.length) return;
+	let mean = 0, power = 0;
+	for (const value of probe) mean += value;
+	mean /= probe.length;
+	const centered = Float32Array.from(probe, (value) => value - mean);
+	for (const value of centered) power += value * value;
+	if (power < 2e-5) return;
+	const begin = Math.max(0, Math.floor((near - .9) * sampleRate));
+	const end = Math.min(reference.length - probe.length, Math.ceil((near + .9) * sampleRate));
+	if (end < begin) return;
+	const scores = new Float32Array(end - begin + 1);
+	let sum = 0, squared = 0, best = -1, at = -1;
+	for (let j = 0; j < centered.length; j++) {
+		const value = reference[begin + j];
+		sum += value;
+		squared += value * value;
+	}
+	// Search every phase. Rolling normalization avoids recalculating reference
+	// energy/mean for each window, keeping this bounded search inexpensive.
+	for (let index = begin; index <= end; index++) {
+		if (index > begin) {
+			const old = reference[index - 1], next = reference[index + centered.length - 1];
+			sum += next - old;
+			const nextPower = next * next, oldPower = old * old;
+			squared += nextPower - oldPower;
+		}
+		let dot = 0;
+		for (let j = 0; j < centered.length; j++) dot += centered[j] * reference[index + j];
+		const meanPower = sum * sum / probe.length;
+		const quality = dot / Math.sqrt(power * Math.max(1e-12, squared - meanPower));
+		scores[index - begin] = quality;
+		if (quality > best) {
+			best = quality;
+			at = index;
+		}
+	}
+	if (best < .82) return;
+	const neighborhood = Math.max(2, Math.ceil(sampleRate * .0015));
+	for (let i = 0; i < scores.length; i++) {
+		if (Math.abs(begin + i - at) <= neighborhood) continue;
+		const quality = scores[i];
+		if (quality >= best - .02 && quality >= .82 && quality >= (scores[i - 1] ?? -Infinity) && quality >= (scores[i + 1] ?? -Infinity)) return;
+	}
+	return {
+		at,
+		quality: Math.min(1, best)
+	};
+}
+
+// Reviewed module: stream
+// The initial response belongs to the player and must remain readable. The
+// continuation belongs to this plugin: do not tee it into an unread branch.
+async function consumeMediaBody(response, owned, byteLimit, consume, complete, readers) {
+	const reader = (owned ? response : response.clone()).body?.getReader();
+	if (!reader) return 0;
+	readers.add(reader);
+	let bytes = 0;
+	try {
+		while (!complete() && bytes < byteLimit) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			const count = Math.min(value.length, byteLimit - bytes);
+			consume(value.subarray(0, count));
+			bytes += count;
+		}
+		return bytes;
+	} finally {
+		readers.delete(reader);
+		// Cancelling a tee can wait for the player branch; never await that here.
+		reader.cancel().catch(() => {});
+	}
+}
+
+// Reviewed module: controller
+function atSeekTarget(position, target) {
+	// Allow ordinary media-time rounding, not a different requested position.
+	return target !== undefined && Number.isFinite(position) && Math.abs(position - target) <= .02;
+}
+function successor(queue, currentId) {
+	const rows = (queue?.getItems() ?? []).map((row) => row.playlistPanelVideoRenderer ?? row.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer);
+	const index = rows.findIndex((row) => row?.selected && row.videoId === currentId);
+	return index < 0 ? undefined : rows[index + 1];
+}
+function createGaplessPlayback(isBlocked = () => false) {
+	const state = {
+		active: false,
+		last: { event: "installed" },
+		attempts: 0,
+		successes: 0,
+		fallbacks: 0
+	};
+	let cancelActive;
+	let output;
+	const nativeGraphs = new WeakMap();
+	const onAudioSource = ({ detail }) => {
+		if (!(detail.mediaElement instanceof HTMLVideoElement) || nativeGraphs.has(detail.mediaElement)) return;
+		try {
+			nativeGraphs.set(detail.mediaElement, prepareNativeGraph(detail.audioContext, detail.audioSource));
+		} catch (error) {
+			console.warn("[gapless-playback] Native audio setup failed", error);
+		}
+	};
+	document.addEventListener("peard:audio-source-created", onAudioSource);
+	function makeOutput(video, ctx) {
+		const graph = nativeGraphs.get(video);
+		if (!graph || graph.context !== ctx || ctx.state === "closed") throw Error("Native audio graph unavailable");
+		const master = ctx.createGain();
+		master.connect(graph.bus);
+		let released = false;
+		let target;
+		const result = {
+			ctx,
+			video,
+			master,
+			delay: graph.delay,
+			gate: graph.gate,
+			setTrack(id) {
+				target = id;
+			},
+			refresh() {
+				result.update();
+			},
+			update() {
+				if (!released) master.gain.value = video.muted ? 0 : video.volume;
+			},
+			release() {
+				if (released) return;
+				released = true;
+				clearInterval(watch);
+				master.gain.value = 0;
+				master.disconnect();
+				graph.gate.gain.cancelScheduledValues(ctx.currentTime);
+				graph.gate.gain.setValueAtTime(1, ctx.currentTime);
+				graph.delay.delayTime.value = 0;
+				for (const type of [
+					"volumechange",
+					"seeking",
+					"pause"
+				]) video.removeEventListener(type, onControl);
+				if (output === result) output = undefined;
+			}
+		};
+		function onControl(event) {
+			if (event.type === "volumechange") result.update();
+			else if (event.type === "seeking" && !atSeekTarget(video.currentTime, result.seekTarget)) {
+				cancelActive?.("manual seek");
+				result.release();
+			} else if (event.type === "pause" && !video.ended && !state.active) result.release();
+		}
+		for (const type of [
+			"volumechange",
+			"seeking",
+			"pause"
+		]) video.addEventListener(type, onControl);
+		const watch = setInterval(() => {
+			const p = document.querySelector("#movie_player");
+			if (p?.querySelector("video") !== video || p?.classList.contains("ad-showing")) {
+				cancelActive?.("native player changed");
+				result.release();
+				return;
+			}
+			const id = p.getVideoData?.()?.video_id;
+			if (!state.active && id && target && id !== target) {
+				result.release();
+				return;
+			}
+			result.refresh();
+		}, 80);
+		result.refresh();
+		return result;
+	}
+	let lastVideo;
+	let lastPosition = 0;
+	let attemptedNext;
+	const launcher = setInterval(() => {
+		if (output && (output.video !== document.querySelector("#movie_player video") || output.ctx.state === "closed")) output.release();
+		if (isBlocked()) {
+			cancelActive?.("another transition plugin is enabled");
+			output?.release();
+			return;
+		}
+		if (state.active) return;
+		const p = document.querySelector("#movie_player");
+		const video = p?.querySelector("video");
+		const info = p?.getVideoData?.();
+		const position = p?.getCurrentTime?.() ?? 0;
+		if (info?.video_id !== lastVideo || position + 10 < lastPosition) attemptedNext = undefined;
+		lastVideo = info?.video_id;
+		lastPosition = position;
+		if (!p || !info?.video_id || !video || video.paused || video.muted || video.playbackRate !== 1 || typeof p.preloadVideoByPlayerVars !== "function" || p?.classList.contains("ad-showing")) return;
+		if (!nativeGraphs.has(video)) return;
+		const remaining = p.getDuration?.() - position;
+		if (!(remaining > 10 && remaining <= 44)) return;
+		const queue = document.querySelector("#queue")?.queue;
+		const next = successor(queue, info.video_id);
+		if (!next?.videoId || next.videoId === info.video_id || next.videoId === attemptedNext) return;
+		attemptedNext = next.videoId;
+		state.active = true;
+		state.endedEpoch = undefined;
+		state.attempts++;
+		state.last = { event: "armed" };
+		try {
+			arm({
+				p,
+				queue,
+				video,
+				currentId: info.video_id,
+				next
+			});
+		} catch {
+			state.active = false;
+			state.fallbacks++;
+			state.last = {
+				event: "fallback",
+				reason: "setup failed"
+			};
+		}
+	}, 350);
+	function arm(selected) {
+		const { p, queue, video, currentId, next } = selected;
+		const t0 = performance.now();
+		const time = () => Math.round(performance.now() - t0);
+		const audio = new Set([
+			249,
+			250,
+			251
+		]);
+		const maxPrefixBytes = MAX_PREFIX_BYTES;
+		let preload, ended, boundary;
+		let adSeen = false, preloadAd = false;
+		let continuationStarted = false, nextQueueCheck = 0;
+		let continuationController;
+		let first;
+		let clip, source, gain;
+		let bridgeAt = 0;
+		let decodedBytes = 0, decoding = false, retriedDecode = false;
+		const parts = new Map();
+		let seekAt;
+		let seekDone = false, terminal = false;
+		let handoffCompleted = false, ownSeek = false, closing = false;
+		let stable = 0, sampleRate = 6e3, stride = 1;
+		let reference = new Float32Array();
+		let analysis;
+		let monitor, splitter;
+		let merger, mutedSink, bridgeGate;
+		let switchAt;
+		let pendingHandoff;
+		let recovering = false, recoveryDeadline = 0;
+		let lastAdjust = -Infinity, corrections = 0;
+		const events = [];
+		if (output && output.video !== video) output.release();
+		const usingOutput = !!output;
+		const ctx = nativeGraphs.get(video).context;
+		ctx.resume().catch(() => {});
+		let bridging = false;
+		const readers = new Set();
+		const xhrListeners = new Map();
+		const label = (id) => id === currentId ? "current" : id === next.videoId ? "next" : "other";
+		function add(event, data) {
+			if ([
+				"ready",
+				"bridge-start",
+				"native-handoff",
+				"handoff-scheduled",
+				"fallback-seek",
+				"fallback",
+				"extension-response"
+			].includes(event)) {
+				const item = {
+					event,
+					epoch: Date.now(),
+					...data
+				};
+				events.push(item);
+				state.last = {
+					...item,
+					events: events.slice(-7)
+				};
+				console.info("[gapless-playback]", event, data ?? "");
+			}
+		}
+		async function retain(header) {
+			if (!header.chunks.length || !audio.has(header.itag) || terminal || source || ended != null || !Number.isSafeInteger(header.byteStart) || header.byteStart + header.size > maxPrefixBytes) return;
+			const bytes = new Uint8Array(header.size);
+			let offset = 0;
+			for (const chunk of header.chunks) {
+				bytes.set(chunk, offset);
+				offset += chunk.length;
+			}
+			if (header.byteStart === 0) {
+				if (bytes[0] !== 26 || bytes[1] !== 69 || bytes[2] !== 223 || bytes[3] !== 163) return;
+				first ??= {
+					bytes,
+					itag: header.itag
+				};
+				return;
+			}
+			if (!first || first.itag !== header.itag || header.byteStart < first.bytes.length) return;
+			if (parts.size >= 64) return;
+			parts.set(header.byteStart, bytes);
+			await decodeContiguous();
+		}
+		async function decodeContiguous() {
+			if (decoding || !first || terminal || ended != null) return;
+			const chunks = [first.bytes];
+			let length = first.bytes.length;
+			while (parts.has(length) && parts.get(length).length > 0) {
+				const chunk = parts.get(length);
+				chunks.push(chunk);
+				length += chunk.length;
+			}
+			if (chunks.length < 2 || length <= decodedBytes || length > maxPrefixBytes) return;
+			decodedBytes = length;
+			decoding = true;
+			const joined = new Uint8Array(length);
+			let pos = 0;
+			for (const chunk of chunks) {
+				joined.set(chunk, pos);
+				pos += chunk.length;
+			}
+			try {
+				const result = await ctx.decodeAudioData(joined.buffer);
+				if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 && result.duration > (clip?.duration ?? 0)) {
+					clip = result;
+					add("ready", { seconds: result.duration });
+				}
+			} catch {
+				// A byte range can end inside a Cluster. Retry at the last Cluster boundary.
+				if (!retriedDecode) {
+					retriedDecode = true;
+					const complete = new Uint8Array(length);
+					let offset = 0;
+					for (const chunk of chunks) {
+						complete.set(chunk, offset);
+						offset += chunk.length;
+					}
+					let cut = 0;
+					for (let i = complete.length - 5; i >= first.bytes.length; i--) {
+						if (complete[i] === 31 && complete[i + 1] === 67 && complete[i + 2] === 182 && complete[i + 3] === 117) {
+							cut = i;
+							break;
+						}
+					}
+					if (cut) {
+						try {
+							const result = await ctx.decodeAudioData(complete.slice(0, cut).buffer);
+							if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27) {
+								clip = result;
+								add("ready", { seconds: result.duration });
+							}
+						} catch {}
+					}
+				}
+			} finally {
+				decoding = false;
+				if (parts.has(length)) decodeContiguous().catch(() => {});
+			}
+		}
+		async function requestContinuation(request, header) {
+			if (!request || !first || continuationStarted || terminal || source || preloadAd) return;
+			const url = new URL(request.url);
+			const range = /^0-(\d+)$/.exec(url.searchParams.get("range") ?? "");
+			const from = first.bytes.length;
+			if (!range || Number(range[1]) + 1 !== from || url.searchParams.get("itag") !== String(first.itag) || header.size !== from || header.byteStart !== 0 || from < 4096 || from > 14e4) return;
+			const total = Number(url.searchParams.get("clen"));
+			const upperBound = Number.isSafeInteger(total) && total > 0 ? total - 1 : maxPrefixBytes - 1;
+			const to = Math.min(upperBound, maxPrefixBytes - 1, from + Math.max(76e3, Math.round(from * 2.1)) - 1);
+			if (to < from) return;
+			continuationStarted = true;
+			const body = await request.body;
+			if (terminal || ended != null || request.init?.method === "POST" && !body) return;
+			url.searchParams.set("range", from + "-" + to);
+			const rn = url.searchParams.get("rn");
+			if (rn != null && /^\d+$/.test(rn)) url.searchParams.set("rn", String(Number(rn) + 1));
+			try {
+				continuationController = new AbortController();
+				const response = await rawFetch.call(window, url.href, {
+					...request.init,
+					...body ? { body } : {},
+					signal: continuationController.signal
+				});
+				add("extension-response", { status: response.status });
+				if (response.ok) await observeFetch(response, "cdn", {
+					continuation: true,
+					from,
+					to
+				});
+			} catch {}
+		}
+		function parser(request, accepted) {
+			const consume = new UmpParser(next.videoId, (header) => {
+				if (terminal || ended != null) return;
+				const continuation = request && "continuation" in request ? request : undefined;
+				if (continuation ? header.byteStart >= continuation.from && header.byteStart + header.size <= continuation.to + 1 : header.byteStart === 0) {
+					accepted?.(header);
+					retain(header).then(() => {
+						if (!continuation) requestContinuation(request, header).catch(() => {});
+					}).catch(() => {});
+				}
+			});
+			return (chunk) => consume.feed(chunk);
+		}
+		function route(input) {
+			try {
+				const url = new URL(typeof input === "string" || input instanceof URL ? input : input?.url, location.href);
+				if (url.hostname.endsWith(".googlevideo.com") && url.pathname === "/videoplayback") return "cdn";
+				if (url.hostname === location.hostname && url.pathname === "/youtubei/v1/player") return "player";
+			} catch {}
+			return null;
+		}
+		function playerResponse(value) {
+			if (!value || typeof value !== "object") return;
+			const response = value;
+			if (response.videoDetails?.videoId === next.videoId && (Array.isArray(response.playerAds) && response.playerAds.length || Array.isArray(response.adPlacements) && response.adPlacements.length)) preloadAd = true;
+		}
+		async function observeFetch(response, kind, request) {
+			if (kind === "player") {
+				const value = await response.clone().json();
+				playerResponse(value);
+				return;
+			}
+			if (!response.ok) return;
+			if (!response.headers.get("content-type")?.includes("ump")) return;
+			const owned = request && "continuation" in request ? request : undefined;
+			let covered = owned?.from ?? 0, complete = false;
+			const ranges = new Map();
+			const consume = parser(request, (range) => {
+				if (!owned) return;
+				ranges.set(range.byteStart, range.size);
+				while ((ranges.get(covered) ?? 0) > 0) {
+					const size = ranges.get(covered);
+					ranges.delete(covered);
+					covered += size;
+				}
+				complete = covered > owned.to;
+			});
+			const framingAllowance = 64 * 1024;
+			const budget = (owned ? owned.to - owned.from + 1 : MAX_PREFIX_BYTES) + framingAllowance;
+			await consumeMediaBody(response, !!owned, budget, consume, () => terminal || ended != null || complete, readers);
+		}
+		const rawFetch = window.fetch;
+		const fetchWrapper = function(input, init) {
+			if (terminal) return rawFetch.call(window, input, init);
+			const kind = route(input);
+			let request;
+			if (kind === "cdn" && !continuationStarted && preload != null && label(p.getVideoData?.()?.video_id) === "current") {
+				const req = input instanceof Request ? input : null;
+				const body = init?.body;
+				let bodyCopy;
+				if (body instanceof ArrayBuffer) bodyCopy = new Uint8Array(body.slice(0));
+				else if (ArrayBuffer.isView(body)) bodyCopy = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+				else if (body instanceof Blob) bodyCopy = body.arrayBuffer().then((a) => new Uint8Array(a), () => undefined);
+				else if (!body && req?.body && req.method === "POST") {
+					try {
+						bodyCopy = req.clone().arrayBuffer().then((a) => new Uint8Array(a), () => undefined);
+					} catch {}
+				}
+				request = {
+					url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+					init: req ? {
+						method: req.method,
+						headers: req.headers,
+						credentials: req.credentials,
+						...init
+					} : init,
+					body: bodyCopy,
+					bodyType: body?.constructor?.name ?? (req?.body ? "Request body" : "none")
+				};
+			}
+			const promise = rawFetch.call(window, input, init);
+			if (kind === "player" || kind === "cdn" && request) promise.then((response) => {
+				observeFetch(response, kind, request).catch(() => {});
+			}, () => {
+				add(kind + "-failed");
+			});
+			return promise;
+		};
+		// oxlint-disable-next-line typescript/unbound-method -- Applied to each requesting XHR via call().
+		const rawOpen = XMLHttpRequest.prototype.open;
+		const openWrapper = function(method, url, async = true, username, password) {
+			const old = xhrListeners.get(this);
+			if (old) this.removeEventListener("loadend", old);
+			rawOpen.call(this, method, url, async, username, password);
+			if (terminal) return;
+			const kind = route(url);
+			if (kind === "player") {
+				const onEnd = () => {
+					xhrListeners.delete(this);
+					try {
+						if (kind === "player") {
+							const value = this.responseType === "json" ? this.response : JSON.parse(this.responseText);
+							playerResponse(value);
+						}
+					} catch {}
+				};
+				xhrListeners.set(this, onEnd);
+				this.addEventListener("loadend", onEnd, { once: true });
+			}
+		};
+		const eventNames = [
+			"ended",
+			"pause",
+			"seeking",
+			"ratechange"
+		];
+		const sample = (data) => downsample(data, stride);
+		const match = (probe, near) => matchWaveform(reference, probe, near, sampleRate);
+		function ownsSeek() {
+			return ownSeek && atSeekTarget(video.currentTime, output?.seekTarget);
+		}
+		function seekNative(target) {
+			if (!output || terminal) return false;
+			if (ownSeek && !ownsSeek()) {
+				stop("external seek");
+				return false;
+			}
+			ownSeek = true;
+			output.seekTarget = Math.max(0, target);
+			try {
+				video.currentTime = output.seekTarget;
+				return true;
+			} catch {
+				stop("native seek unavailable");
+				return false;
+			}
+		}
+		function compare({ inputBuffer }) {
+			if (ownSeek && !ownsSeek()) {
+				stop("external seek");
+				return;
+			}
+			if (terminal || closing || !output || !clip || !bridgeGate || video.paused || video.seeking || ctx.currentTime - lastAdjust < .3) return;
+			const near = ctx.currentTime - bridgeAt;
+			const a = match(sample(inputBuffer.getChannelData(0)), near);
+			const b = match(sample(inputBuffer.getChannelData(1)), near);
+			if (!a || !b) {
+				stable = 0;
+				return;
+			}
+			const delta = (b.at - a.at) / sampleRate;
+			if (Math.abs(delta) < .0015) {
+				if (++stable < 24 || near < 5 || near + .22 >= clip.duration) return;
+				switchAt = ctx.currentTime + .075;
+				bridgeGate.gain.setValueAtTime(0, switchAt);
+				output.gate.gain.setValueAtTime(1, switchAt);
+				closing = true;
+				pendingHandoff = {
+					differenceMs: Math.round(delta * 1e4) / 10,
+					handoffEpoch: Date.now() + 75,
+					quality: Math.round(Math.min(a.quality, b.quality) * 100)
+				};
+				add("handoff-scheduled", pendingHandoff);
+				return;
+			}
+			stable = 0;
+			if (++corrections > 10) return;
+			const requestedDelay = output.delay.delayTime.value + delta;
+			if (requestedDelay >= 0 && requestedDelay < 1) {
+				output.delay.delayTime.value = requestedDelay;
+				lastAdjust = ctx.currentTime;
+			} else if (delta < 0 && near + 1 < clip.duration) {
+				seekAt = time();
+				seekDone = false;
+				output.delay.delayTime.value = 0;
+				if (!seekNative(video.currentTime - delta + .38)) return;
+				lastAdjust = ctx.currentTime + .15;
+			}
+		}
+		function alignNative() {
+			if (!output || !clip || !source || closing || terminal || video.paused || video.seeking || video.readyState < 3) return;
+			const near = ctx.currentTime - bridgeAt;
+			// Drain the previous song's delayed tail before changing the native delay.
+			if (near < .1) return;
+			if (seekAt == null && near + .8 < clip.duration) {
+				seekAt = time();
+				lastAdjust = ctx.currentTime;
+				output.delay.delayTime.value = 0;
+				seekNative(video.currentTime + near - p.getCurrentTime() + .38);
+				return;
+			}
+			if (monitor || !seekDone && time() - (seekAt ?? 0) <= 600) return;
+			output.refresh();
+			splitter = ctx.createChannelSplitter(2);
+			const nativeSplitter = ctx.createChannelSplitter(2);
+			merger = ctx.createChannelMerger(2);
+			source.connect(splitter).connect(merger, 0, 0);
+			output.delay.connect(nativeSplitter).connect(merger, 0, 1);
+			monitor = ctx.createScriptProcessor(2048, 2, 1);
+			mutedSink = ctx.createGain();
+			mutedSink.gain.value = 0;
+			merger.connect(monitor).connect(mutedSink).connect(ctx.destination);
+			monitor.onaudioprocess = compare;
+			analysis = {
+				nativeSplitter,
+				delay: output.delay
+			};
+		}
+		function startBridge() {
+			const queuedId = successor(queue, currentId)?.videoId;
+			if (source || terminal) return;
+			if (queuedId !== next.videoId) {
+				stop("next item changed");
+				return;
+			}
+			if (!clip || clip.duration < 7 || ctx.state !== "running" || video.muted || adSeen || preloadAd) {
+				add("bridge-skipped", {
+					decoded: clip?.duration ?? 0,
+					context: ctx.state,
+					preloadAd
+				});
+				return;
+			}
+			if (!output) {
+				output = makeOutput(video, ctx);
+			}
+			output.setTrack(next.videoId);
+			gain = output.master;
+			source = ctx.createBufferSource();
+			source.buffer = clip;
+			source.playbackRate.value = 1;
+			bridgeGate = ctx.createGain();
+			source.connect(bridgeGate).connect(gain);
+			stride = Math.max(1, Math.round(clip.sampleRate / 6e3));
+			sampleRate = ctx.sampleRate / stride;
+			reference = sample(clip.getChannelData(0));
+			const tail = usingOutput ? output.delay.delayTime.value : 0;
+			bridgeAt = ctx.currentTime + tail;
+			output.gate.gain.cancelScheduledValues(ctx.currentTime);
+			output.gate.gain.setValueAtTime(0, bridgeAt);
+			source.onended = () => {
+				if (terminal) return;
+				if (switchAt != null && ctx.currentTime >= switchAt && !video.paused && video.playbackRate === 1 && label(p.getVideoData()?.video_id) === "next") completeHandoff();
+				else reconcileNative();
+			};
+			bridging = true;
+			source.start(bridgeAt);
+			state.endedEpoch = Date.now() + Math.round(tail * 1e3);
+			add("bridge-start", { seconds: clip.duration });
+		}
+		function completeHandoff() {
+			if (terminal || handoffCompleted) return;
+			handoffCompleted = true;
+			state.successes++;
+			add("native-handoff", pendingHandoff);
+			stop("waveform transition complete");
+		}
+		function reconcileNative() {
+			if (terminal || recovering) return;
+			// A newer seek can supersede ours without a second `seeking` event.
+			// Never use prefix recovery to overwrite that newer playback position.
+			if (ownSeek && !ownsSeek() || video.seeking && !ownSeek) {
+				stop("external seek");
+				return;
+			}
+			const nativeTime = p.getCurrentTime();
+			const heard = Math.min(clip?.duration ?? 0, Math.max(0, ctx.currentTime - bridgeAt));
+			if (!output || label(p.getVideoData()?.video_id) !== "next" || video.paused || !Number.isFinite(nativeTime) || !Number.isFinite(video.currentTime) || Math.abs(nativeTime - heard) < .002) {
+				stop("prefix exhausted before waveform match");
+				return;
+			}
+			recovering = true;
+			closing = true;
+			switchAt = undefined;
+			pendingHandoff = undefined;
+			output.gate.gain.cancelScheduledValues(ctx.currentTime);
+			output.gate.gain.setValueAtTime(0, ctx.currentTime);
+			output.delay.delayTime.value = 0;
+			seekDone = false;
+			recoveryDeadline = time() + 1e3;
+			// Preserve the per-song position even on a cumulative MediaSource clock.
+			if (seekNative(video.currentTime + heard - nativeTime)) {
+				add("fallback-seek", { heardSeconds: heard });
+			}
+		}
+		const onMedia = ({ type }) => {
+			const track = label(p.getVideoData?.()?.video_id);
+			if (type === "seeking" && !ownsSeek()) {
+				stop("seeked");
+				return;
+			}
+			if (type === "ratechange" && video.playbackRate !== 1) {
+				stop("playback rate changed");
+				return;
+			}
+			// Internal alignment seeks never request pause. Honor an actual pause,
+			// including while the next element is buffering or a seek is pending.
+			if (type === "pause" && video.paused && !video.ended && (track === "current" || track === "next" && bridging)) {
+				stop("paused");
+				return;
+			}
+			if (type === "ended" && track === "current" && ended == null) {
+				ended = time();
+				try {
+					startBridge();
+				} catch {
+					stop("bridge could not start");
+				}
+			}
+		};
+		const onSeeked = () => {
+			if (!ownsSeek()) {
+				stop("external seek");
+				return;
+			}
+			if (seekAt != null || recovering) seekDone = true;
+			// A seek can complete while ScriptProcessor still holds pre-seek input.
+			// Let those blocks drain before using them for another correction.
+			if (ownSeek) lastAdjust = ctx.currentTime;
+			ownSeek = false;
+			if (output) output.seekTarget = undefined;
+		};
+		const onVolume = () => {
+			output?.update();
+		};
+		function stop(reason) {
+			if (terminal) return;
+			terminal = true;
+			ownSeek = false;
+			if (output) output.seekTarget = undefined;
+			if (!handoffCompleted) {
+				state.fallbacks++;
+				add("fallback", { reason });
+			}
+			try {
+				source?.stop();
+			} catch {}
+			// Keep the exact input node: release() clears output on cancellation.
+			// Disconnect this edge independently of the other node cleanups.
+			try {
+				analysis?.delay.disconnect(analysis.nativeSplitter);
+			} catch {}
+			if (!handoffCompleted && output) output.release();
+			continuationController?.abort();
+			clearInterval(timer);
+			for (const name of eventNames) video.removeEventListener(name, onMedia, name === "ended");
+			video.removeEventListener("seeked", onSeeked);
+			video.removeEventListener("volumechange", onVolume);
+			if (monitor) monitor.onaudioprocess = null;
+			try {
+				source?.disconnect();
+				bridgeGate?.disconnect();
+				monitor?.disconnect();
+				splitter?.disconnect();
+				merger?.disconnect();
+				mutedSink?.disconnect();
+				analysis?.nativeSplitter.disconnect();
+			} catch {}
+			// Pear owns this AudioContext; never close it during patch cleanup.
+			first = undefined;
+			clip = undefined;
+			parts.clear();
+			if (window.fetch === fetchWrapper) window.fetch = rawFetch;
+			if (XMLHttpRequest.prototype.open === openWrapper) XMLHttpRequest.prototype.open = rawOpen;
+			for (const [xhr, listener] of xhrListeners) xhr.removeEventListener("loadend", listener);
+			xhrListeners.clear();
+			for (const reader of readers) reader.cancel().catch(() => {});
+			readers.clear();
+			state.active = false;
+			cancelActive = undefined;
+		}
+		window.fetch = fetchWrapper;
+		XMLHttpRequest.prototype.open = openWrapper;
+		// Observe the end before the player's normal target listeners advance the
+		// queue and change the per-song ID used to validate this prepared prefix.
+		for (const name of eventNames) video.addEventListener(name, onMedia, name === "ended");
+		video.addEventListener("seeked", onSeeked);
+		video.addEventListener("volumechange", onVolume);
+		const timer = setInterval(() => {
+			const track = label(p.getVideoData?.()?.video_id);
+			const remaining = p.getDuration() - p.getCurrentTime();
+			adSeen ||= p?.classList.contains("ad-showing");
+			if (track === "next" && boundary == null) boundary = time();
+			if (adSeen || p.querySelector("video") !== video) {
+				stop("native player changed");
+				output?.release();
+				return;
+			}
+			if (output) output.refresh();
+			if (ownSeek && !ownsSeek()) {
+				stop("external seek");
+				return;
+			}
+			if (track === "other" && p.getVideoData?.()?.video_id) {
+				stop("queue changed");
+				output?.release();
+				return;
+			}
+			if (!ended && track === "current" && time() >= nextQueueCheck) {
+				nextQueueCheck = time() + 200;
+				const actualNext = successor(queue, currentId)?.videoId;
+				if (actualNext !== next.videoId) {
+					stop("next item changed");
+					return;
+				}
+			}
+			if (bridging && ctx.state !== "running") {
+				stop("audio context stopped");
+				return;
+			}
+			if (bridging && video.paused && !video.ended) {
+				stop("paused");
+				return;
+			}
+			if (recovering) {
+				if (!video.seeking && seekDone && video.readyState >= 3 || time() >= recoveryDeadline) stop("native position fallback");
+				return;
+			}
+			if (switchAt != null && ctx.currentTime >= switchAt + .12) {
+				completeHandoff();
+				return;
+			}
+			if (bridging && !closing && track === "next") alignNative();
+			if (preload == null && track === "current" && remaining > 10 && remaining <= 42) {
+				const endpoint = next.navigationEndpoint?.watchEndpoint;
+				const vars = {
+					video_id: next.videoId,
+					start: 0,
+					external_list: true
+				};
+				if (endpoint?.playlistId) vars.list = endpoint.playlistId;
+				if (endpoint?.playerParams) vars.player_params = endpoint.playerParams;
+				preload = time();
+				try {
+					p.preloadVideoByPlayerVars(vars);
+				} catch {
+					stop("preload unavailable");
+				}
+			}
+			if (boundary != null && !bridging) stop("normal playback resumed");
+			else if (time() > 15e4 && !handoffCompleted) stop("transition timed out");
+		}, 28);
+		cancelActive = stop;
+	}
+	return {
+		status: () => ({
+			active: state.active,
+			attempts: state.attempts,
+			successes: state.successes,
+			fallbacks: state.fallbacks,
+			...state.last
+		}),
+		stop: () => {
+			clearInterval(launcher);
+			document.removeEventListener("peard:audio-source-created", onAudioSource);
+			cancelActive?.("disabled");
+			output?.release();
+		}
+	};
+}
+
+// Pear 3.12.0/3.12.1 do not emit the upstream PR's early source event.
+// This adapter emits the same event synchronously before the source is returned
+// to Pear/MR4. The reviewed engine owns per-source routing and all transitions.
+const restorers = [];
+const controller = createGaplessPlayback(() =>
+  window.mainConfig?.plugins?.getPlugins?.()?.crossfade?.enabled ?? false);
+for (const prototype of new Set([
+  window.AudioContext?.prototype,
+  window.webkitAudioContext?.prototype,
+])) {
+  if (typeof prototype?.createMediaElementSource !== 'function') continue;
+  const create = prototype.createMediaElementSource;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, 'createMediaElementSource');
+  function createWithEarlyEvent(element) {
+    const source = Reflect.apply(create, this, arguments);
+    if (element instanceof HTMLVideoElement) {
+      document.dispatchEvent(new CustomEvent('peard:audio-source-created', {
+        detail: { audioContext: this, audioSource: source, mediaElement: element },
+      }));
+    }
+    return source;
+  }
+  prototype.createMediaElementSource = createWithEarlyEvent;
+  restorers.push(() => {
+    // A later plugin may have installed its own hook; do not overwrite it.
+    if (prototype.createMediaElementSource !== createWithEarlyEvent) return;
+    if (descriptor) Object.defineProperty(prototype, 'createMediaElementSource', descriptor);
+    else delete prototype.createMediaElementSource;
   });
-  // Register before Pear creates its MediaElementAudioSourceNode. Every original
-  // front/rear/plugin connection is forwarded through the same native-context bus.
-  const nativeGraphs = new WeakMap();
-  for (const prototype of new Set([window.AudioContext?.prototype, window.webkitAudioContext?.prototype])) {
-    if (!prototype || typeof prototype.createMediaElementSource !== 'function') continue;
-    const create = prototype.createMediaElementSource;
-    prototype.createMediaElementSource = function (element) {
-      const node = Reflect.apply(create, this, arguments);
-      if (element?.tagName !== 'VIDEO' || !Object.isExtensible(node)) return node;
-      const connect = node.connect, disconnect = node.disconnect;
-      let delay, gate, bus;
-      try {
-        delay = this.createDelay(1.1);
-        gate = this.createGain();
-        bus = this.createGain();
-        Reflect.apply(connect, node, [delay]);
-        delay.connect(gate).connect(bus);
-        Object.defineProperties(node, {
-          connect: { configurable: true, writable: true,
-            value: function () { return Reflect.apply(bus.connect, bus, arguments); } },
-          disconnect: { configurable: true, writable: true,
-            value: function () { return Reflect.apply(bus.disconnect, bus, arguments); } },
-        });
-        nativeGraphs.set(element, { ctx: this, node, delay, gate, bus });
-      } catch {
-        delete node.connect;
-        delete node.disconnect;
-        try { if (delay) Reflect.apply(disconnect, node, [delay]); } catch {}
-        try { delay?.disconnect(); gate?.disconnect(); bus?.disconnect(); } catch {}
-      }
-      return node;
-    };
-  }
-
-  function makeOutput(video, ctx) {
-    const graph = nativeGraphs.get(video);
-    if (!graph || graph.ctx !== ctx || ctx.state === 'closed') throw Error('Native audio graph unavailable');
-    const master = ctx.createGain();
-    master.connect(graph.bus);
-    let released = false, target;
-    const result = {
-      ctx, video, master, delay: graph.delay, gate: graph.gate, internalSeek: false,
-      setTrack(id) { target = id; },
-      refresh() { result.update(); },
-      update() { if (!released) master.gain.value = video.muted ? 0 : video.volume; },
-      release() {
-        if (released) return;
-        released = true;
-        clearInterval(watch);
-        master.gain.value = 0;
-        master.disconnect();
-        graph.gate.gain.cancelScheduledValues(ctx.currentTime);
-        graph.gate.gain.setValueAtTime(1, ctx.currentTime);
-        graph.delay.delayTime.value = 0;
-        for (const type of ['volumechange', 'seeking', 'pause']) video.removeEventListener(type, onControl);
-        if (output === result) output = undefined;
-      },
-    };
-    function onControl(event) {
-      if (event.type === 'volumechange') result.update();
-      else if (event.type === 'seeking' && !result.internalSeek) {
-        cancelActive?.('manual seek'); result.release();
-      } else if (event.type === 'pause' && !video.ended && !state.active) result.release();
-    }
-    for (const type of ['volumechange', 'seeking', 'pause']) video.addEventListener(type, onControl);
-    const watch = setInterval(() => {
-      const p = document.querySelector('#movie_player');
-      if (p?.querySelector('video') !== video || p.classList.contains('ad-showing')) {
-        cancelActive?.('native player changed'); result.release(); return;
-      }
-      const id = p.getVideoData?.()?.video_id;
-      if (!state.active && id && target && id !== target) { result.release(); return; }
-      result.refresh();
-    }, 80);
-    result.refresh();
-    return result;
-  }
-
-  let lastVideo, lastPosition = 0, attemptedNext;
-  const launcher = setInterval(() => {
-    if (output && (output.video !== document.querySelector('#movie_player video') ||
-        output.ctx.state === 'closed')) output.release();
-    if (state.active) return;
-    const p = document.querySelector('#movie_player');
-    const video = p?.querySelector('video');
-    const info = p?.getVideoData?.();
-    const position = p?.getCurrentTime?.() ?? 0;
-    if (info?.video_id !== lastVideo || position + 10 < lastPosition) attemptedNext = undefined;
-    lastVideo = info?.video_id;
-    lastPosition = position;
-    if (!info?.video_id || !video || video.paused || video.muted || video.playbackRate !== 1 ||
-        typeof p.preloadVideoByPlayerVars !== 'function' || p.classList.contains('ad-showing')) return;
-    if (!nativeGraphs.has(video)) return;
-    const remaining = p.getDuration?.() - position;
-    if (!(remaining > 10 && remaining <= 44)) return;
-    const queue = document.querySelector('#queue')?.queue;
-    const rows = (queue?.getItems?.() ?? []).map((row) =>
-      row.playlistPanelVideoRenderer ??
-      row.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer);
-    const index = rows.findIndex((row) => row?.selected && row.videoId === info.video_id);
-    const next = index < 0 ? null : rows[index + 1];
-    if (!next?.videoId || next.videoId === info.video_id || next.videoId === attemptedNext) return;
-    attemptedNext = next.videoId;
-    state.active = true;
-    state.endedEpoch = undefined;
-    state.attempts++;
-    state.last = { event: 'armed' };
-    try { arm({ p, queue, video, currentId: info.video_id, next, index }); }
-    catch { state.active = false; state.fallbacks++; state.last = { event: 'fallback', reason: 'setup failed' }; }
-  }, 350);
-
-  function arm(selected) {
-
-  const { p, queue, video, currentId, next, index } = selected;
-  const t0 = performance.now();
-  const time = () => Math.round(performance.now() - t0);
-  const audio = new Set([249, 250, 251]);
-  const maxPrefixBytes = 360000;
-  let preload, ended, boundary, adSeen = false, preloadAd = false;
-  let continuationStarted = false, continuationController, nextQueueCheck = 0;
-  let first, clip, source, gain, bridgeAt;
-  let decodedBytes = 0, decoding = false, retriedDecode = false;
-  const parts = new Map();
-  let seekAt, seekDone = false, terminal = false;
-  let waveformHandoff = false, ownSeek = false, closing = false;
-  let stable = 0, reference, sampleRate, stride, analysis;
-  let monitor, splitter, merger, mutedSink, bridgeGate, switchAt;
-  let lastAdjust = -Infinity, corrections = 0;
-  const events = [];
-  if (output && output.video !== video) output.release();
-  const usingOutput = !!output;
-  const ctx = nativeGraphs.get(video).ctx;
-  void ctx.resume().catch(() => {});
-  const hardwareMute = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
-  let muteLocked = false;
-  const readers = new Set();
-  const xhrListeners = new Map();
-  const decoded = new TextDecoder();
-  const label = (id) => id === currentId ? 'current' : id === next.videoId ? 'next' : 'other';
-  function add(event, data) {
-    if (['ready', 'bridge-start', 'native-handoff', 'fallback', 'extension-response'].includes(event)) {
-      const item = { event, epoch: Date.now(), ...data };
-      events.push(item);
-      state.last = { ...item, events: events.slice(-7) };
-      console.info('[Pear gapless]', event, data ?? '');
-    }
-  }
-
-  async function retain(header) {
-    if (!header.chunks.length || !audio.has(header.itag) || terminal || source || ended != null ||
-        !Number.isSafeInteger(header.byteStart) || header.byteStart + header.size > maxPrefixBytes) return;
-    const bytes = new Uint8Array(header.size);
-    let offset = 0;
-    for (const chunk of header.chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    if (header.byteStart === 0) {
-      if (bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) return;
-      first ??= { bytes, itag: header.itag };
-      return;
-    }
-    if (!first || first.itag !== header.itag || header.byteStart < first.bytes.length) return;
-    parts.set(header.byteStart, bytes);
-    await decodeContiguous();
-  }
-
-  async function decodeContiguous() {
-    if (decoding || !first || terminal || ended != null) return;
-    const chunks = [first.bytes];
-    let length = first.bytes.length;
-    while (parts.has(length) && parts.get(length).length > 0) {
-      const chunk = parts.get(length);
-      chunks.push(chunk);
-      length += chunk.length;
-    }
-    if (chunks.length < 2 || length <= decodedBytes || length > maxPrefixBytes) return;
-    decodedBytes = length;
-    decoding = true;
-    const joined = new Uint8Array(length);
-    let pos = 0;
-    for (const chunk of chunks) { joined.set(chunk, pos); pos += chunk.length; }
-    try {
-      const result = await ctx.decodeAudioData(joined.buffer);
-      if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 &&
-          result.duration > (clip?.duration ?? 0)) {
-        clip = result;
-        add('ready', { seconds: result.duration });
-      }
-    } catch {
-      // A byte range can end inside a Cluster. Retry at the last Cluster boundary.
-      if (!retriedDecode) {
-        retriedDecode = true;
-        const complete = new Uint8Array(length);
-        let offset = 0;
-        for (const chunk of chunks) { complete.set(chunk, offset); offset += chunk.length; }
-        let cut = 0;
-        for (let i = complete.length - 5; i >= first.bytes.length; i--) {
-          if (complete[i] === 0x1f && complete[i + 1] === 0x43 &&
-              complete[i + 2] === 0xb6 && complete[i + 3] === 0x75) { cut = i; break; }
-        }
-        if (cut) {
-          try {
-            const result = await ctx.decodeAudioData(complete.slice(0, cut).buffer);
-            if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27) {
-              clip = result;
-              add('ready', { seconds: result.duration });
-            }
-          } catch {}
-        }
-      }
-    } finally {
-      decoding = false;
-      if (parts.has(length)) void decodeContiguous();
-    }
-  }
-
-  function uint(bytes, at, ump) {
-    if (at >= bytes.length) return null;
-    const first = bytes[at];
-    if (ump) {
-      const n = first < 128 ? 1 : first < 192 ? 2 : first < 224 ? 3 : first < 240 ? 4 : 5;
-      if (at + n > bytes.length) return null;
-      if (n === 1) return [first, at + 1];
-      if (n === 5) {
-        const view = new DataView(bytes.buffer, bytes.byteOffset + at + 1, 4);
-        return [view.getUint32(0, true), at + n];
-      }
-      const shift = 8 - n;
-      let value = first & ((1 << shift) - 1);
-      for (let i = 1; i < n; i++) value += bytes[at + i] * 2 ** (shift + 8 * (i - 1));
-      return [value, at + n];
-    }
-    let value = 0;
-    for (let i = 0; i < 10 && at + i < bytes.length; i++) {
-      const byte = bytes[at + i];
-      value += (byte & 127) * 2 ** (7 * i);
-      if (byte < 128) return [value, at + i + 1];
-    }
-    return null;
-  }
-
-  function proto(bytes) {
-    const fields = new Map();
-    let at = 0;
-    while (at < bytes.length) {
-      const tag = uint(bytes, at, false);
-      if (!tag) break;
-      const [key, offset] = tag;
-      at = offset;
-      const wire = key & 7;
-      if (wire === 0 || wire === 2) {
-        const data = uint(bytes, at, false);
-        if (!data) break;
-        const [size, start] = data;
-        at = start + (wire === 2 ? size : 0);
-        if (at > bytes.length) break;
-        fields.set(key >> 3, wire === 2 ? bytes.subarray(start, at) : size);
-      } else if (wire === 1 || wire === 5) {
-        at += wire === 1 ? 8 : 4;
-      } else break;
-    }
-    return fields;
-  }
-
-  async function requestContinuation(request, header) {
-    if (!request || !first || continuationStarted || terminal || source || preloadAd) return;
-    const url = new URL(request.url);
-    const range = /^0-(\d+)$/.exec(url.searchParams.get('range') ?? '');
-    const from = first.bytes.length;
-    if (!range || Number(range[1]) + 1 !== from || url.searchParams.get('itag') !== String(first.itag) ||
-        header.size !== from || header.byteStart !== 0 || from < 4096 || from > 140000) return;
-    const total = Number(url.searchParams.get('clen'));
-    const upperBound = Number.isSafeInteger(total) && total > 0 ? total - 1 : maxPrefixBytes - 1;
-    const to = Math.min(upperBound, maxPrefixBytes - 1, from + Math.max(76000, Math.round(from * 2.1)) - 1);
-    if (to < from) return;
-    continuationStarted = true;
-    const body = await request.body;
-    if (terminal || ended != null || (request.init?.method === 'POST' && !body)) return;
-    url.searchParams.set('range', from + '-' + to);
-    const rn = url.searchParams.get('rn');
-    if (rn != null && /^\d+$/.test(rn)) url.searchParams.set('rn', String(Number(rn) + 1));
-    try {
-      continuationController = new AbortController();
-      const response = await rawFetch.call(window, url.href, {
-        ...request.init, ...(body ? { body } : {}), signal: continuationController.signal,
-      });
-      add('extension-response', { status: response.status });
-      if (response.ok) await observeFetch(response, 'cdn', { continuation: true, from, to });
-    } catch {}
-  }
-
-  function parser(request) {
-    let rest = new Uint8Array();
-    const headers = new Map();
-    return (chunk) => {
-      if (rest.length + chunk.length > 12 * 1024 * 1024) throw Error('capture limit');
-      const data = new Uint8Array(rest.length + chunk.length);
-      data.set(rest);
-      data.set(chunk, rest.length);
-      let offset = 0;
-      while (offset < data.length) {
-        const part = uint(data, offset, true);
-        const length = part && uint(data, part[1], true);
-        if (!length || length[1] + length[0] > data.length) break;
-        const [type] = part;
-        const [size, start] = length;
-        const end = start + size;
-        offset = end;
-        if (type === 20) {
-          const f = proto(data.subarray(start, end));
-          const id = f.get(2);
-          const format = f.get(13);
-          const itag = f.get(3) ?? (format instanceof Uint8Array ? proto(format).get(1) : undefined);
-          if (!audio.has(itag) || !(id instanceof Uint8Array) || decoded.decode(id) !== next.videoId) continue;
-          headers.set(f.get(1), { itag, byteStart: f.get(6), chunks: [], size: 0 });
-        } else if (type === 21 && size > 1) {
-          const header = headers.get(data[start]);
-          if (header && !terminal && ended == null && header.size + size - 1 <= maxPrefixBytes) {
-            header.chunks.push(data.slice(start + 1, end));
-            header.size += size - 1;
-          }
-        } else if (type === 22 && size) {
-          const header = headers.get(data[start]);
-          if (header && !terminal && ended == null) {
-            if (request?.continuation
-              ? header.byteStart >= request.from && header.byteStart + header.size <= request.to + 1
-              : header.byteStart === 0) {
-              void retain(header).then(() => {
-                if (!request?.continuation) void requestContinuation(request, header);
-              });
-            }
-          }
-          headers.delete(data[start]);
-        }
-      }
-      rest = data.slice(offset);
-    };
-  }
-
-  function route(input) {
-    try {
-      const url = new URL(typeof input === 'string' || input instanceof URL ? input : input?.url, location.href);
-      if (url.hostname.endsWith('.googlevideo.com') && url.pathname === '/videoplayback') return 'cdn';
-      if (url.hostname === location.hostname && url.pathname === '/youtubei/v1/player') return 'player';
-    } catch {}
-    return null;
-  }
-
-  function playerResponse(value, status) {
-    const track = label(value?.videoDetails?.videoId);
-    if (track === 'next' && (value?.playerAds?.length || value?.adPlacements?.length)) preloadAd = true;
-    add('player-response', { track, status });
-  }
-
-  async function observeFetch(response, kind, request) {
-    if (kind === 'player') {
-      const value = await response.clone().json();
-      playerResponse(value, response.status);
-      return;
-    }
-    if (!response.ok) return;
-    if (!response.headers.get('content-type')?.includes('ump')) return;
-    const reader = response.clone().body?.getReader();
-    if (!reader) return;
-    readers.add(reader);
-    const consume = parser(request);
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        consume(value);
-      }
-    } finally {
-      readers.delete(reader);
-      void reader.cancel().catch(() => {});
-    }
-  }
-
-  const rawFetch = window.fetch;
-  const fetchWrapper = function (input, init) {
-    const kind = route(input);
-    let request;
-    if (kind === 'cdn' && !continuationStarted && preload != null &&
-        label(p.getVideoData?.()?.video_id) === 'current') {
-      const req = input instanceof Request ? input : null;
-      const body = init?.body;
-      let bodyCopy = null;
-      if (body instanceof ArrayBuffer) bodyCopy = new Uint8Array(body.slice(0));
-      else if (ArrayBuffer.isView(body)) bodyCopy = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
-      else if (body instanceof Blob) bodyCopy = body.arrayBuffer().then((a) => new Uint8Array(a), () => null);
-      else if (!body && req?.body && req.method === 'POST') {
-        try { bodyCopy = req.clone().arrayBuffer().then((a) => new Uint8Array(a), () => null); } catch {}
-      }
-      request = {
-        url: req?.url ?? String(input),
-        init: req ? { method: req.method, headers: req.headers, credentials: req.credentials, ...init } : init,
-        body: bodyCopy, bodyType: body?.constructor?.name ?? (req?.body ? 'Request body' : 'none'),
-      };
-    }
-    const promise = rawFetch.apply(this, arguments);
-    if (kind === 'player' || (kind === 'cdn' && request)) promise.then(
-      (response) => { void observeFetch(response, kind, request).catch(() => {}); },
-      () => { add(kind + '-failed'); },
-    );
-    return promise;
-  };
-  const rawOpen = XMLHttpRequest.prototype.open;
-  const openWrapper = function (method, url) {
-    const old = xhrListeners.get(this);
-    if (old) this.removeEventListener('loadend', old);
-    const result = rawOpen.apply(this, arguments);
-    const kind = route(url);
-    if (kind === 'player') {
-      const onEnd = () => {
-        xhrListeners.delete(this);
-        try {
-          if (kind === 'player') {
-            const value = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
-            playerResponse(value, this.status);
-          }
-        } catch {}
-      };
-      xhrListeners.set(this, onEnd);
-      this.addEventListener('loadend', onEnd, { once: true });
-    }
-    return result;
-  };
-
-  const eventNames = ['ended', 'pause', 'seeking'];
-  function downsample(data) {
-    const result = new Float32Array(Math.floor(data.length / stride));
-    for (let i = 0; i < result.length; i++) {
-      let sum = 0;
-      for (let j = 0; j < stride; j++) sum += data[i * stride + j];
-      result[i] = sum / stride;
-    }
-    return result;
-  }
-
-  function match(probe, near) {
-    let mean = 0, power = 0;
-    for (const value of probe) mean += value;
-    mean /= probe.length;
-    const centered = Float32Array.from(probe, value => value - mean);
-    for (const value of centered) power += value * value;
-    if (power < 0.00002) return;
-    const begin = Math.max(0, Math.floor((near - 0.9) * sampleRate));
-    const end = Math.min(reference.length - probe.length, Math.ceil((near + 0.9) * sampleRate));
-    let best = -1, at = -1;
-    function score(index) {
-      let sum = 0, squared = 0, dot = 0;
-      for (let j = 0; j < centered.length; j++) {
-        const value = reference[index + j];
-        sum += value; squared += value * value; dot += centered[j] * value;
-      }
-      const quality = dot / Math.sqrt(power * Math.max(1e-12, squared - sum * sum / probe.length));
-      if (quality > best) { best = quality; at = index; }
-    }
-    for (let index = begin; index <= end; index += 3) score(index);
-    if (at < 0) return;
-    const coarse = at;
-    for (let index = Math.max(begin, coarse - 2); index <= Math.min(end, coarse + 2); index++) score(index);
-    if (best >= 0.82) return { at, quality: best };
-  }
-
-  function compare({ inputBuffer }) {
-    if (terminal || closing || !output || video.paused || video.seeking || ctx.currentTime - lastAdjust < 0.3) return;
-    const near = ctx.currentTime - bridgeAt;
-    const a = match(downsample(inputBuffer.getChannelData(0)), near);
-    const b = match(downsample(inputBuffer.getChannelData(1)), near);
-    if (!a || !b) { stable = 0; return; }
-    const delta = (b.at - a.at) / sampleRate;
-    if (Math.abs(delta) < 0.0015) {
-      if (++stable < 24 || near < 5 || near + 0.22 >= clip.duration) return;
-      switchAt = ctx.currentTime + 0.075;
-      bridgeGate.gain.setValueAtTime(0, switchAt);
-      output.gate.gain.setValueAtTime(1, switchAt);
-      waveformHandoff = true;
-      closing = true;
-      state.successes++;
-      add('native-handoff', { differenceMs: Math.round(delta * 10000) / 10,
-        handoffEpoch: Date.now() + 75, quality: Math.round(Math.min(a.quality, b.quality) * 100) });
-      return;
-    }
-    stable = 0;
-    if (++corrections > 10) return;
-    const requestedDelay = output.delay.delayTime.value + delta;
-    if (requestedDelay >= 0 && requestedDelay < 1) {
-      output.delay.delayTime.value = requestedDelay;
-      lastAdjust = ctx.currentTime;
-    } else if (delta < 0 && near + 1 < clip.duration) {
-      output.internalSeek = true;
-      ownSeek = true;
-      seekAt = time();
-      seekDone = false;
-      output.delay.delayTime.value = 0;
-      video.currentTime += -delta + 0.38;
-      lastAdjust = ctx.currentTime + 0.15;
-    }
-  }
-
-  function alignNative() {
-    if (!output || closing || terminal || video.paused || video.seeking || video.readyState < 3) return;
-    const near = ctx.currentTime - bridgeAt;
-    // Drain the previous song's delayed tail before changing the native delay.
-    if (near < 0.1) return;
-    if (seekAt == null && near + 0.8 < clip.duration) {
-      output.internalSeek = true;
-      ownSeek = true;
-      seekAt = time();
-      output.delay.delayTime.value = 0;
-      video.currentTime += near - p.getCurrentTime() + 0.38;
-      return;
-    }
-    if (monitor || (!seekDone && time() - seekAt <= 600)) return;
-    output.refresh();
-    splitter = ctx.createChannelSplitter(2);
-    const nativeSplitter = ctx.createChannelSplitter(2);
-    merger = ctx.createChannelMerger(2);
-    source.connect(splitter).connect(merger, 0, 0);
-    output.delay.connect(nativeSplitter).connect(merger, 0, 1);
-    monitor = ctx.createScriptProcessor(2048, 2, 1);
-    mutedSink = ctx.createGain();
-    mutedSink.gain.value = 0;
-    merger.connect(monitor).connect(mutedSink).connect(ctx.destination);
-    monitor.onaudioprocess = compare;
-    analysis = { nativeSplitter };
-  }
-
-  function startBridge() {
-    const nextStillQueued = (queue?.getItems?.() ?? [])[index + 1];
-    const queuedId = (nextStillQueued?.playlistPanelVideoRenderer ??
-      nextStillQueued?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer)?.videoId;
-    if (source || terminal || !clip || clip.duration < 7 || ctx.state !== 'running' ||
-        !hardwareMute?.get || !hardwareMute?.set || video.muted || adSeen || preloadAd || queuedId !== next.videoId) {
-      add('bridge-skipped', { decoded: clip?.duration ?? 0, context: ctx.state, preloadAd });
-      return;
-    }
-    if (!output) {
-      output = makeOutput(video, ctx);
-    }
-    output.setTrack(next.videoId);
-    gain = output.master;
-    source = ctx.createBufferSource();
-    source.buffer = clip;
-    source.playbackRate.value = 1;
-    bridgeGate = ctx.createGain();
-    source.connect(bridgeGate).connect(gain);
-    stride = Math.max(1, Math.round(clip.sampleRate / 6000));
-    sampleRate = ctx.sampleRate / stride;
-    reference = downsample(clip.getChannelData(0));
-    const tail = usingOutput ? output.delay.delayTime.value : 0;
-    bridgeAt = ctx.currentTime + tail;
-    output.gate.gain.cancelScheduledValues(ctx.currentTime);
-    output.gate.gain.setValueAtTime(0, bridgeAt);
-    source.onended = () => {
-      if (!terminal && !waveformHandoff) stop('prefix exhausted before waveform match');
-    };
-    muteLocked = true;
-    source.start(bridgeAt);
-    state.endedEpoch = Date.now() + Math.round(tail * 1000);
-    add('bridge-start', { seconds: clip.duration });
-  }
-
-  const onMedia = ({ type }) => {
-    const track = label(p.getVideoData?.()?.video_id);
-    if (type === 'ended' && track === 'current' && ended == null) {
-      ended = time();
-      try { startBridge(); } catch { stop('bridge could not start'); }
-    } else if (type === 'pause' && track === 'next' && muteLocked && seekDone && !video.seeking && !ownSeek) {
-      stop('paused');
-    } else if (type === 'seeking' && track === 'next' && muteLocked && !ownSeek) {
-      stop('seeked');
-    }
-  };
-  const onSeeked = () => {
-    if (seekAt != null) seekDone = true;
-    ownSeek = false;
-    if (output) output.internalSeek = false;
-  };
-  const onVolume = () => { output?.update(); };
-
-  function stop(reason) {
-    if (terminal) return;
-    terminal = true;
-    if (!waveformHandoff) { state.fallbacks++; add('fallback', { reason }); }
-
-    try { source?.stop(); } catch {}
-    if (!waveformHandoff && output) output.release();
-    continuationController?.abort();
-    clearInterval(timer);
-    for (const name of eventNames) video.removeEventListener(name, onMedia);
-    video.removeEventListener('seeked', onSeeked);
-    video.removeEventListener('volumechange', onVolume);
-    if (monitor) monitor.onaudioprocess = null;
-    try {
-      source?.disconnect(); bridgeGate?.disconnect(); monitor?.disconnect(); splitter?.disconnect(); merger?.disconnect(); mutedSink?.disconnect();
-      if (analysis && output) output.delay.disconnect(analysis.nativeSplitter);
-      analysis?.nativeSplitter.disconnect();
-    } catch {}
-    // Pear owns this AudioContext; never close it during patch cleanup.
-    first = null;
-    clip = null;
-    parts.clear();
-    if (window.fetch === fetchWrapper) window.fetch = rawFetch;
-    if (XMLHttpRequest.prototype.open === openWrapper) XMLHttpRequest.prototype.open = rawOpen;
-    for (const [xhr, listener] of xhrListeners) xhr.removeEventListener('loadend', listener);
-    xhrListeners.clear();
-    for (const reader of readers) void reader.cancel().catch(() => {});
-    readers.clear();
-    state.active = false;
-    cancelActive = undefined;
-  }
-
-  window.fetch = fetchWrapper;
-  XMLHttpRequest.prototype.open = openWrapper;
-  for (const name of eventNames) video.addEventListener(name, onMedia);
-  video.addEventListener('seeked', onSeeked);
-  video.addEventListener('volumechange', onVolume);
-  const timer = setInterval(() => {
-    const track = label(p.getVideoData?.()?.video_id);
-    const remaining = p.getDuration() - p.getCurrentTime();
-    adSeen ||= p.classList.contains('ad-showing');
-    if (track === 'next' && boundary == null) boundary = time();
-    if (adSeen || p.querySelector('video') !== video) { stop('native player changed'); output?.release(); return; }
-    if (output) output.refresh();
-    if (switchAt != null && ctx.currentTime >= switchAt + 0.12) {
-      stop('waveform transition complete');
-      return;
-    }
-    if (track === 'other' && p.getVideoData?.()?.video_id) { stop('queue changed'); output?.release(); return; }
-    if (!ended && track === 'current' && time() >= nextQueueCheck) {
-      nextQueueCheck = time() + 200;
-      const activeQueue = (queue?.getItems?.() ?? [])[index + 1];
-      const actualNext = (activeQueue?.playlistPanelVideoRenderer ??
-        activeQueue?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer)?.videoId;
-      if (actualNext !== next.videoId) { stop('next item changed'); return; }
-    }
-
-    if (muteLocked && ctx.state !== 'running') { stop('audio context stopped'); return; }
-    if (muteLocked && !closing && track === 'next') alignNative();
-    if (preload == null && track === 'current' && remaining > 10 && remaining <= 42) {
-      const endpoint = next.navigationEndpoint?.watchEndpoint;
-      const vars = { video_id: next.videoId, start: 0, external_list: true };
-      if (endpoint?.playlistId) vars.list = endpoint.playlistId;
-      if (endpoint?.playerParams) vars.player_params = endpoint.playerParams;
-      preload = time();
-      try { p.preloadVideoByPlayerVars(vars); } catch { stop('preload unavailable'); }
-    }
-    if (boundary != null && !muteLocked) stop('normal playback resumed');
-    else if (time() > 150000 && !waveformHandoff) stop('transition timed out');
-  }, 28);
-  cancelActive = stop;
-
-  }
+}
+window.pearQueueGapless = Object.freeze({
+  status: controller.status,
+  stop() {
+    controller.stop();
+    for (const restore of restorers) restore();
+  },
+});
 })();
 
 /* Local Pear sidebar ordered playback v1. */

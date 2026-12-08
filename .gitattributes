@@ -1,2 +1,8 @@
 # The compatibility recipe checks this exact payload byte for byte.
 support/pear-gapless-renderer.js -text whitespace=cr-at-eol
+src/gapless/*.mjs text eol=lf
+tests/*.mjs text eol=lf
+tests/fixtures/*.mjs text eol=lf
+src/local-entry.js text eol=lf
+src/sidebar-ordered.js -text whitespace=cr-at-eol
+tools/build-renderer.mjs text eol=lf

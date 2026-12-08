@@ -1,0 +1,15 @@
+{
+  "name": "pear-gapless-local-patch",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build-renderer.mjs",
+    "check": "node tools/build-renderer.mjs --check && node --check support/pear-gapless-renderer.js && node tests/check-waveform-alignment.cjs && node tests/check-audio-routing.cjs",
+    "check:repair": "python tests/check-repair.py",
+    "test": "playwright test --workers=1 --reporter=line"
+  },
+  "engines": { "node": ">=22.12" },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "electron": "45.3.2"
+  }
+}

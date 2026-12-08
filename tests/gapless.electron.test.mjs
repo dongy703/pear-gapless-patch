@@ -1,0 +1,311 @@
+import path from "node:path";
+import { test, expect, _electron as electron } from "@playwright/test";
+import { getGaplessModules } from "./fixtures/gapless-modules.mjs";
+const root = path.resolve(import.meta.dirname, "..");
+let modules;
+let app;
+let page;
+test.beforeAll(async () => {
+	modules = await getGaplessModules();
+});
+test.beforeEach(async ({}, info) => {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+	env.PEAR_GAPLESS_TEST_PROFILE = info.outputPath("profile");
+	delete env.ELECTRON_RUN_AS_NODE;
+	app = await electron.launch({
+		cwd: root,
+		args: [path.join(root, "tests/fixtures/gapless-electron.cjs")],
+		env
+	});
+	page = await app.firstWindow();
+});
+test.afterEach(async () => {
+	if (test.info().status !== test.info().expectedStatus) console.log(await page.evaluate("window.harness ? JSON.stringify({status:harness.controller.status(),duration:harness.video.duration,position:harness.video.currentTime,requests:harness.requests}) : 'No harness'").catch(() => "Page unavailable"));
+	await app?.close();
+});
+test("native bus forwards connections and mixes a prefix without muting or closing the media context", async () => {
+	const result = await page.evaluate(async (url) => {
+		const { prepareNativeGraph, resetNativeGraph } = await import(url);
+		const context = new AudioContext();
+		const source = context.createBufferSource();
+		const buffer = context.createBuffer(1, context.sampleRate, context.sampleRate);
+		const samples = buffer.getChannelData(0);
+		for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i * .08) * .2;
+		source.buffer = buffer;
+		source.loop = true;
+		// The graph's native source API is AudioNode.connect/disconnect. Using a
+		// buffer source exercises those exact browser methods without a network URL.
+		const graph = prepareNativeGraph(context, source);
+		const analyser = context.createAnalyser();
+		const originalDestination = source.connect(context.destination);
+		source.disconnect(context.destination);
+		source.connect(analyser);
+		analyser.connect(context.destination);
+		source.start();
+		await context.resume();
+		const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+		const energy = () => {
+			const data = new Float32Array(analyser.fftSize);
+			analyser.getFloatTimeDomainData(data);
+			return data.reduce((sum, value) => sum + value * value, 0) / data.length;
+		};
+		await wait(150);
+		const native = energy();
+		graph.gate.gain.value = 0;
+		await wait(150);
+		const gated = energy();
+		const prefix = context.createBufferSource();
+		prefix.buffer = buffer;
+		prefix.loop = true;
+		prefix.connect(graph.bus);
+		prefix.start();
+		await wait(150);
+		const bridged = energy();
+		prefix.stop();
+		resetNativeGraph(graph);
+		await wait(150);
+		const restored = energy();
+		const state = context.state;
+		await context.close();
+		return {
+			native,
+			gated,
+			bridged,
+			restored,
+			state,
+			connectsToDestination: originalDestination === context.destination
+		};
+	}, modules["audio-graph"]);
+	expect(result.connectsToDestination).toBe(true);
+	expect(result.native).toBeGreaterThan(.005);
+	expect(result.gated).toBeLessThan(1e-8);
+	expect(result.bridged).toBeGreaterThan(.005);
+	expect(result.restored).toBeGreaterThan(.005);
+	expect(result.state).toBe("running");
+});
+async function prepareController() {
+	await page.evaluate(async (url) => {
+		const { createGaplessPlayback } = await import(url);
+		const controller = createGaplessPlayback(() => model.blocked);
+		const p = document.createElement("div");
+		p.id = "movie_player";
+		const video = document.createElement("video");
+		p.append(video);
+		document.body.append(p);
+		const queue = document.createElement("div");
+		queue.id = "queue";
+		document.body.append(queue);
+		const model = {
+			id: "first",
+			position: 174,
+			next: "next",
+			blocked: false
+		};
+		Object.assign(p, {
+			getVideoData: () => ({ video_id: model.id }),
+			getCurrentTime: () => model.position,
+			getDuration: () => 200,
+			preloadVideoByPlayerVars: () => fetch("https://r1.test.googlevideo.com/videoplayback?range=0-8191&itag=251")
+		});
+		Object.assign(queue, { queue: { getItems: () => [{ playlistPanelVideoRenderer: {
+			videoId: model.id,
+			selected: true
+		} }, { playlistPanelVideoRenderer: { videoId: model.next } }] } });
+		// A real local audio media element; unsupported preload data deliberately
+		// exercises the safe native-playback fallback, not a mocked audio clock.
+		const rate = 8e3, frames = rate * 2, bytes = new ArrayBuffer(44 + frames * 2), view = new DataView(bytes);
+		const str = (at, text) => [...text].forEach((x, i) => view.setUint8(at + i, x.charCodeAt(0)));
+		str(0, "RIFF");
+		view.setUint32(4, bytes.byteLength - 8, true);
+		str(8, "WAVE");
+		str(12, "fmt ");
+		view.setUint32(16, 16, true);
+		view.setUint16(20, 1, true);
+		view.setUint16(22, 1, true);
+		view.setUint32(24, rate, true);
+		view.setUint32(28, rate * 2, true);
+		view.setUint16(32, 2, true);
+		view.setUint16(34, 16, true);
+		str(36, "data");
+		view.setUint32(40, frames * 2, true);
+		for (let i = 0; i < frames; i++) view.setInt16(44 + i * 2, Math.sin(i * .2) * 6e3, true);
+		video.src = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+		video.loop = true;
+		const context = new AudioContext(), source = context.createMediaElementSource(video);
+		document.dispatchEvent(new CustomEvent("peard:audio-source-created", { detail: {
+			audioContext: context,
+			audioSource: source,
+			mediaElement: video
+		} }));
+		source.connect(context.destination);
+		const rawFetch = async () => new Response(new Uint8Array([1, 2]), { headers: { "content-type": "audio/webm" } });
+		window.fetch = rawFetch;
+		const nativeOpen = XMLHttpRequest.prototype.open;
+		await video.play();
+		await context.resume();
+		Object.assign(window, { harness: {
+			controller,
+			model,
+			context,
+			video,
+			rawFetch,
+			nativeOpen
+		} });
+	}, modules.controller);
+	await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(true);
+}
+for (const action of [
+	"queue",
+	"seek",
+	"skip",
+	"ad",
+	"rate",
+	"conflict",
+	"element"
+]) {
+	test(`changing ${action} cancels prefetch and preserves native playback and methods`, async () => {
+		await prepareController();
+		await page.evaluate((action) => {
+			const h = window.harness;
+			if (action === "queue") h.model.next = "replacement";
+			if (action === "seek") h.video.dispatchEvent(new Event("seeking"));
+			if (action === "skip") h.model.id = "manual-skip";
+			if (action === "ad") document.querySelector("#movie_player").classList.add("ad-showing");
+			if (action === "rate") h.video.playbackRate = 1.25;
+			if (action === "conflict") h.model.blocked = true;
+			if (action === "element") document.querySelector("#movie_player").replaceChildren(document.createElement("video"));
+		}, action);
+		await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(false);
+		const status = await page.evaluate(`({playing: !harness.video.paused, muted: harness.video.muted, context: harness.context.state,
+      fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
+		expect(status).toEqual({
+			playing: action !== "element",
+			muted: false,
+			context: "running",
+			fetchRestored: true,
+			xhrRestored: true
+		});
+		await page.evaluate("harness.controller.stop()");
+	});
+}
+test("real Opus prefixes bridge consecutive natural media ends through the original audio context", async () => {
+	test.setTimeout(9e4);
+	await page.evaluate(async (modules) => {
+		const { opus, wav } = await import(modules["gapless-audio"]);
+		const { mediaHeader, frame, concat } = await import(modules["gapless-ump"]);
+		const { createGaplessPlayback } = await import(modules.controller);
+		const encoded = await opus(26);
+		const boundary = Math.min(5e4, encoded.length - 1);
+		const requests = [];
+		const rawFetch = async (input) => {
+			const url = new URL(String(input));
+			requests.push(url.searchParams.get("range"));
+			const from = Number(url.searchParams.get("range").split("-")[0]);
+			const to = Number(url.searchParams.get("range").split("-")[1]);
+			const bytes = encoded.slice(from, to + 1);
+			const result = concat(mediaHeader(url.searchParams.get("track"), from), frame(21, new Uint8Array([1, ...bytes])), frame(22, [1]));
+			return new Response(result, { headers: { "content-type": "application/vnd.yt-ump" } });
+		};
+		window.fetch = rawFetch;
+		const nativeOpen = XMLHttpRequest.prototype.open;
+		const controller = createGaplessPlayback();
+		const player = document.createElement("div");
+		player.id = "movie_player";
+		const video = document.createElement("video");
+		video.volume = .4;
+		player.append(video);
+		document.body.append(player);
+		const queue = document.createElement("div");
+		queue.id = "queue";
+		document.body.append(queue);
+		const model = { id: "first" };
+		Object.assign(player, {
+			getVideoData: () => ({ video_id: model.id }),
+			getCurrentTime: () => model.id === "first" ? 174 + video.currentTime : video.currentTime,
+			getDuration: () => model.id === "first" ? 200 : 26,
+			preloadVideoByPlayerVars: (vars) => fetch(`https://r1.test.googlevideo.com/videoplayback?range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1&track=${vars.video_id}`)
+		});
+		Object.assign(queue, { queue: { getItems: () => [
+			"first",
+			"next",
+			"third"
+		].map((videoId) => ({ playlistPanelVideoRenderer: {
+			videoId,
+			selected: videoId === model.id
+		} })) } });
+		const context = new AudioContext(), source = context.createMediaElementSource(video);
+		document.dispatchEvent(new CustomEvent("peard:audio-source-created", { detail: {
+			audioContext: context,
+			audioSource: source,
+			mediaElement: video
+		} }));
+		source.connect(context.destination);
+		video.src = URL.createObjectURL(new Blob([wav(4)], { type: "audio/wav" }));
+		await video.play();
+		await context.resume();
+		while (controller.status().event !== "ready") {
+			if (video.ended) throw Error("Preload did not complete before the first song ended");
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		video.addEventListener("ended", () => {
+			if (model.id === "third") return;
+			model.id = model.id === "first" ? "next" : "third";
+			video.src = URL.createObjectURL(new Blob([encoded], { type: "audio/webm" }));
+			video.play().catch(console.error);
+		});
+		Object.assign(window, { harness: {
+			controller,
+			context,
+			video,
+			requests,
+			rawFetch,
+			nativeOpen
+		} });
+	}, modules);
+	await expect.poll(() => page.evaluate("harness.controller.status().successes"), { timeout: 5e4 }).toBe(2);
+	await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(false);
+	const result = await page.evaluate(`({status: harness.controller.status(), playing: !harness.video.paused,
+    muted: harness.video.muted, context: harness.context.state, requests: harness.requests,
+    fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
+	expect(result.status.fallbacks).toBe(0);
+	expect(Math.abs(result.status.differenceMs)).toBeLessThan(1.5);
+	expect(result.requests).toHaveLength(4);
+	expect(result.playing).toBe(true);
+	expect(result.muted).toBe(false);
+	expect(result.context).toBe("running");
+	expect(result.fetchRestored).toBe(true);
+	expect(result.xhrRestored).toBe(true);
+	await page.evaluate("harness.controller.stop()");
+});
+for (const [outcome, preparationDelay] of [
+	["pause", 0],
+	["rate", 0],
+	["complete", 0],
+	["complete", 1200]
+]) {
+	test(`native analysis input is removed after ${outcome} (${preparationDelay}ms preparation delay), preserving native output`, async () => {
+		const result = await page.evaluate(async ({ modules, outcome, preparationDelay }) => {
+			const { checkAnalysisCleanup } = await import(modules["gapless-cleanup"]);
+			return await checkAnalysisCleanup(modules, outcome, preparationDelay);
+		}, {
+			modules,
+			outcome,
+			preparationDelay
+		});
+		expect(result.connectedBefore).toBe(true);
+		expect(result.inputRemained).toBe(false);
+		expect(result.contextState).toBe("running");
+		if (outcome === "complete") {
+			expect(result.successes).toBe(1);
+			expect(result.fallbacks).toBe(0);
+			expect(result.delayBefore).toBeGreaterThan(.01);
+			expect(result.delayAfter).toBeCloseTo(result.delayBefore, 5);
+		} else {
+			expect(result.successes).toBe(0);
+			expect(result.fallbacks).toBe(1);
+			expect(result.delayAfter).toBe(0);
+		}
+		if (outcome !== "pause") expect(result.energy).toBeGreaterThan(1e-5);
+	});
+}
