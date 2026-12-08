@@ -9,7 +9,7 @@ export async function getGaplessModules() {
   const modules = {};
   for (const name of [
     'audio-graph', 'ump', 'waveform', 'stream', 'controller',
-    'gapless-ump', 'gapless-audio', 'gapless-regression', 'gapless-cleanup',
+    'gapless-ump', 'gapless-audio', 'gapless-regression', 'gapless-cleanup', 'gapless-startup',
   ]) {
     const filename = name.startsWith('gapless-')
       ? path.join(root, 'tests/fixtures', name + '.mjs')
