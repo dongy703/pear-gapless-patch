@@ -93,6 +93,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	} }));
 	const analyser = context.createAnalyser();
 	source.connect(analyser).connect(context.destination);
+	const analyserWindow = analyser.fftSize / context.sampleRate;
 	const urls = [URL.createObjectURL(new Blob([wav(2)], { type: "audio/wav" })), URL.createObjectURL(new Blob([nextBytes], { type: "audio/wav" }))];
 	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const until = async (check, label) => {
@@ -117,12 +118,20 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
               this.port.postMessage(this.blocks.length);
               return;
             }
-            const joined = new Float32Array(this.blocks.length * 128);
-            this.blocks.forEach((block, i) => joined.set(block, i * 128));
+            const firstFrame = this.firstFrame ?? currentFrame;
+            const start = typeof data === 'number'
+              ? Math.min(this.blocks.length, Math.max(0, Math.ceil(
+                  (Math.round(data * sampleRate) - firstFrame) / 128
+                )))
+              : 0;
+            const joined = new Float32Array((this.blocks.length - start) * 128);
+            for (let i = start; i < this.blocks.length; i++)
+              joined.set(this.blocks[i], (i - start) * 128);
             this.port.postMessage(joined, [joined.buffer]);
           };
         }
         process(inputs) {
+          this.firstFrame ??= currentFrame;
           const channel = inputs[0][0];
           this.blocks.push(channel ? channel.slice() : new Float32Array(128));
           return true;
@@ -141,10 +150,10 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			capture.port.onmessage = ({ data }) => resolve(data);
 			capture.port.postMessage("mark");
 		});
-		const read = async () => {
+		const read = async (fromAudioTime) => {
 			const pcm = await new Promise((resolve) => {
 				capture.port.onmessage = ({ data }) => resolve(data);
-				capture.port.postMessage(null);
+				capture.port.postMessage(fromAudioTime ?? null);
 			});
 			analyser.disconnect(capture);
 			capture.disconnect();
@@ -540,8 +549,9 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 		};
 	}
 	let resumeTimer;
-	let loadStartedAt;
+	let loadingStarted;
 	try {
+		const loadingOutput = !explicitPause && pauseMs == null && variation == null ? await recordOutput() : undefined;
 		video.src = urls[0];
 		await video.play();
 		await context.resume();
@@ -551,22 +561,47 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			model.id = "B";
 			model.state = 3;
 			video.src = urls[1];
-			loadStartedAt = performance.now();
+			loadingStarted = {
+				wallTime: performance.now(),
+				audioTime: context.currentTime
+			};
 		});
-		await until(() => loadStartedAt != null, "No native source replacement");
-		await wait(250);
+		await until(() => loadingStarted != null, "No native source replacement");
+		const nativeStartAt = loadingStarted.wallTime + 1200;
+		// Discard the preceding track's samples from the analyser window.
+		const freshBridgeAudioAt = context.currentTime + analyserWindow;
+		let bridgeEnergy = 0;
+		await until(() => video.paused && controller.status().active && context.currentTime >= freshBridgeAudioAt && (bridgeEnergy = energy()) > 1e-5, "No audible prefix during native loading");
 		const nativePausedDuringLoading = video.paused;
 		const bridgeActiveDuringLoading = controller.status().active;
-		const bridgeEnergy = energy();
+		if (loadingOutput) {
+			// Keep native playback blocked for the simulated load while the render
+			// thread records bridge PCM, including gaps between page observations.
+			await wait(Math.max(0, nativeStartAt - performance.now()));
+			// Use the render clock at source replacement, even if this page was
+			// busy when the bridge began. Give the preceding PCM one window to drain.
+			const pcm = await loadingOutput.read(loadingStarted.audioTime + analyserWindow);
+			const block = 128;
+			if (pcm.length < 3 * block) throw Error("No bridge PCM recorded during loading");
+			let silentBlocks = 0;
+			for (let offset = 0; offset + block <= pcm.length; offset += block) {
+				if (pcm.subarray(offset, offset + block).some((sample) => Math.abs(sample) > 1e-4)) {
+					silentBlocks = 0;
+				} else if (++silentBlocks >= 3) {
+					throw Error("Bridge PCM went silent during native loading");
+				}
+			}
+		}
 		// Sample the loading state before allowing the simulated native startup,
 		// even when the renderer runs the observation later than intended.
 		resumeTimer = setTimeout(() => {
 			if (model.state !== 2) video.play().then(() => {
 				model.state = 1;
 			}).catch(console.error);
-		}, Math.max(0, 1200 - (performance.now() - loadStartedAt)));
+		}, Math.max(0, nativeStartAt - performance.now()));
 		const logicalPause = variation === "player pause before native pause" || variation === "seek during player pause" || variation === "seek on resume from player pause" || variation === "rate change during player pause";
 		const pauseBeforeNativePause = logicalPause ? await measurePauseBeforeNativePause() : undefined;
+		let nativeEnergyAfter;
 		if (!logicalPause && explicitPause) {
 			// The element is already paused. A real player pause must be detected
 			// from state 2 even when there is no second HTML `pause` event.
@@ -574,7 +609,9 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			await until(() => !controller.status().active, "Player pause ignored");
 		} else if (!logicalPause) {
 			await until(() => !controller.status().active && (controller.status().successes === 1 || pauseMs != null && controller.status().reason === "native handoff interrupted"), "Native output did not take over");
-			await wait(100);
+			// Make sure the analyser is measuring native output after the handoff.
+			const freshNativeAudioAt = context.currentTime + analyserWindow;
+			await until(() => !video.paused && !video.seeking && video.readyState >= 3 && context.currentTime >= freshNativeAudioAt && (nativeEnergyAfter = energy()) > 1e-5, "No audible native output after handoff");
 		}
 		const pauseContinuity = pauseMs == null ? undefined : await measurePause(pauseMs);
 		return {
@@ -583,7 +620,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			nativePausedDuringLoading,
 			bridgeActiveDuringLoading,
 			bridgeEnergy,
-			nativeEnergyAfter: energy(),
+			nativeEnergyAfter: nativeEnergyAfter ?? energy(),
 			successes: controller.status().successes,
 			fallbacks: controller.status().fallbacks,
 			pausedAfter: video.paused,
