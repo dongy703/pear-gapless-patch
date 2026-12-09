@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "referenceVersion": "3.12.0",
-  "payloadSha256": "0d9be15f6517ea0c9c21974797a3992823764d061867e0116fddcdd9e671a18f",
+  "payloadSha256": "84403d43cf17a0869ec0c608cb1313e32dd61ac2de2fcadc1902bd4351e7b44e",
   "approvedComponents": [
     {
       "mainPath": "dist/main/index.js",
