@@ -400,6 +400,22 @@ for (const { variation, selected } of [
 	{
 		variation: "clamped startup position",
 		selected: 115
+	},
+	{
+		variation: "manual zero after clamp",
+		selected: 0
+	},
+	{
+		variation: "seek before metadata and play",
+		selected: 168
+	},
+	{
+		variation: "decimal fragment startup",
+		selected: 115
+	},
+	{
+		variation: "repeated fragment startup",
+		selected: 115
 	}
 ]) {
 	test(`same-track reload resumes audible PCM at the user's ${selected}s seek (${variation})`, async () => {
@@ -417,17 +433,21 @@ for (const { variation, selected } of [
 			variation
 		});
 		expect(result.selected).toBe(selected);
-		if (variation === "clamped startup position") {
+		if (variation === "seek before metadata and play") {
+			expect(result.eventsBeforeMetadata).toEqual(["play", "waiting"]);
+			expect(result.beforeResume - selected).toBeGreaterThan(.15);
+		} else if (variation === "clamped startup position") {
 			expect(result.playsBeforeResume).toBe(0);
 			expect(result.pausedBeforeResume).toBe(true);
 			expect(result.beforeResume).toBeCloseTo(173, 6);
-		} else if (selected === 168 || selected === 114.65) {
+		} else if (selected === 168 || selected === 114.65 || selected === 0) {
 			expect(result.playsBeforeResume).toBe(0);
 			expect(result.pausedBeforeResume).toBe(true);
 			expect(result.beforeResume).toBeCloseTo(selected, 6);
-		} else if (variation === "fragment startup") {
-			expect(result.beforeResume).toBeGreaterThan(15);
-			expect(result.beforeResume).toBeLessThan(16);
+		} else if (variation.endsWith("fragment startup")) {
+			const fragmentPosition = variation === "repeated fragment startup" ? 25 : 15;
+			expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
+			expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
 		} else expect(result.beforeResume - selected).toBeGreaterThan(.15);
 		expect(result.silence).toBeLessThan(1e-6);
 		expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
