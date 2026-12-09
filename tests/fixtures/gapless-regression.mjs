@@ -15,6 +15,7 @@ export async function regressionHarness(modules, order = [
 		ready: 4,
 		seeking: false,
 		mediaTime: 100,
+		playerTime: undefined,
 		clock: 0,
 		seeks: [],
 		closes: 0
@@ -55,7 +56,7 @@ export async function regressionHarness(modules, order = [
 		getVideoData: () => ({ video_id: model.id }),
 		getPlayerState: () => model.playerState,
 		getDuration: () => 200,
-		getCurrentTime: () => model.id === "A" ? 174 : model.mediaTime - 100,
+		getCurrentTime: () => model.id === "A" ? 174 : model.playerTime ?? model.mediaTime - 100,
 		preloadVideoByPlayerVars: (vars) => fetch("https://r1.test.googlevideo.com/videoplayback?range=0-4095&itag=251&clen=8192&track=" + vars.video_id)
 	});
 	Object.assign(queue, { queue: { getItems: () => model.order.map((videoId) => ({ playlistPanelVideoRenderer: {
