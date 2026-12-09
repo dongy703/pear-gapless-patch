@@ -432,6 +432,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			"seeking",
 			"seeked",
 			"emptied",
+			"loadedmetadata",
 			"pause",
 			"play",
 			"playing",
@@ -631,7 +632,10 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (event?.type === "emptied" || video.readyState === 0 || !sameNativeResource(retainedOutput.resource, resource)) {
 				held.reloading = true;
 				retainedOutput.resource = resource;
-			} else if (event?.type === "playing") held.reloading = false;
+			}
+			// The decoder's initial seek can finish while the media is still paused.
+			// The first playing event can also be our first sight of the new URL.
+			if (event?.type === "playing" || video.readyState > 0 && !video.seeking && (event?.type === "loadedmetadata" || event?.type === "seeked")) held.reloading = false;
 			const id = p.getVideoData?.()?.video_id;
 			if (id && id !== target) held.position = undefined;
 			// Startup seeks belong to the new resource. A subsequent live native
@@ -646,7 +650,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				return;
 			}
 			held.resumeDeadline ??= performance.now() + recoveryTimeoutMs;
-			if (id === target && video.readyState > 0 && !video.seeking) {
+			if (id === target && !held.reloading && video.readyState > 0 && !video.seeking) {
 				if (Math.abs(video.currentTime - held.position) <= 128 / ctx.sampleRate) {
 					result.release();
 					return;
