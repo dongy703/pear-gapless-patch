@@ -153,9 +153,10 @@ for (const action of [
 		expect(outcome.before.gate).toBe(1);
 		expect(outcome.before.prefixGate).toBe(0);
 		expect(outcome.before.status.successes).toBe(0);
-		expect(outcome.after.mediaTime).toBe(outcome.before.mediaTime);
-		expect(outcome.after.seeks).toHaveLength(outcome.writeCount);
-		expect(outcome.after.delay).toBe(action === "disable" ? 0 : .2);
+		const correction = action === "pause" ? .2 : 0;
+		expect(outcome.after.mediaTime).toBeCloseTo(outcome.before.mediaTime - correction, 6);
+		expect(outcome.after.seeks).toHaveLength(outcome.writeCount + Number(action === "pause"));
+		expect(outcome.after.delay).toBe(action === "rate" ? .2 : 0);
 		expect(outcome.after.gate).toBe(action === "pause" ? 0 : 1);
 	});
 }
@@ -197,7 +198,8 @@ for (const audio of ["matching", "wrong source"]) {
 for (const completion of [
 	"pending",
 	"seeked",
-	"user seek"
+	"user seek",
+	"reload"
 ]) {
 	test(`pausing during resume verification keeps the original heard position (${completion})`, async () => {
 		await prepareAlignmentSeek();
@@ -214,6 +216,12 @@ for (const completion of [
 		const paused = await page.evaluate((completion) => {
 			const probe = harness.model.mediaTime;
 			if (completion !== "pending") harness.finishSeek();
+			if (completion === "reload") {
+				harness.model.ready = 0;
+				harness.model.mediaTime = 0;
+				harness.model.playerTime = 0;
+				harness.video.dispatchEvent(new Event("emptied"));
+			}
 			harness.model.playerState = 2;
 			harness.pause();
 			return {
@@ -223,7 +231,7 @@ for (const completion of [
 		}, completion);
 		expect(paused.gate).toBe(0);
 		expect(paused.status.event).toBe("pause-recovery");
-		expect(paused.mediaTime).toBe(paused.probe);
+		expect(paused.mediaTime).toBe(completion === "reload" ? 0 : paused.probe);
 		expect(paused.seeks).toHaveLength(2);
 		if (completion === "user seek") {
 			const userSeek = await page.evaluate(() => {
@@ -240,14 +248,19 @@ for (const completion of [
 			if (harness.model.seeking) harness.finishSeek();
 			harness.model.clock += 2;
 			harness.model.paused = false;
+			harness.model.ready = 4;
 			harness.model.playerState = 1;
 		});
+		if (completion === "reload") {
+			await expect.poll(() => page.evaluate("harness.nodes.some(node=>node.onaudioprocess)")).toBe(true);
+			await page.evaluate("harness.feedIdentity()");
+		}
 		await expect.poll(() => page.evaluate("harness.model.seeks.length")).toBe(3);
 		await page.evaluate(() => harness.finishRecovery());
 		const resumed = await page.evaluate(() => harness.snapshot());
 		expect(resumed.gate).toBe(1);
 		expect(resumed.status.reason).toBe("native position fallback");
-		expect(resumed.mediaTime).toBeCloseTo(heard, 1);
+		expect(resumed.mediaTime).toBeCloseTo(completion === "reload" ? heard - 100 : heard, 1);
 	});
 }
 test("pausing an aligned prefix preserves the heard position before the native delay", async () => {
@@ -530,39 +543,53 @@ for (const notification of ["emptied", "poll"]) {
 		expect(restarted.seeks).toEqual(buffered.seeks);
 	});
 }
-test("a user pause after post-gate rebuffering silences the delay and resumes without a seek", async () => {
-	await prepareSwitch();
-	const result = await page.evaluate(() => {
-		harness.model.clock += .1;
-		harness.model.ready = 2;
-		harness.model.playerState = 3;
-		harness.video.dispatchEvent(new Event("waiting"));
-		harness.pause();
-		const buffering = harness.snapshot();
-		harness.model.playerState = 2;
-		harness.pause();
-		const paused = harness.snapshot();
-		harness.model.clock += .05;
-		harness.model.paused = false;
-		harness.model.ready = 4;
-		harness.model.playerState = 1;
-		harness.video.dispatchEvent(new Event("playing"));
-		const draining = harness.snapshot();
-		harness.model.clock += .2;
-		return {
-			buffering,
-			paused,
-			draining,
-			resumed: harness.snapshot()
-		};
+for (const state of [
+	"queued",
+	"drained",
+	"manual seek"
+]) {
+	test(`a user pause after post-gate rebuffering resumes at the owned position (${state})`, async () => {
+		await prepareSwitch();
+		const result = await page.evaluate((state) => {
+			harness.model.clock += .1;
+			harness.model.ready = 2;
+			harness.model.playerState = 3;
+			harness.video.dispatchEvent(new Event("waiting"));
+			harness.pause();
+			const buffering = harness.snapshot();
+			const writes = [...buffering.seeks];
+			if (state === "drained") harness.model.clock += .25;
+			harness.model.playerState = 2;
+			harness.pause();
+			const paused = harness.snapshot();
+			if (harness.model.seeking) {
+				harness.video.dispatchEvent(new Event("seeking"));
+				if (state === "manual seek") harness.video.currentTime = 160;
+				harness.finishSeek();
+			}
+			harness.model.clock += .05;
+			harness.model.paused = false;
+			harness.model.ready = 4;
+			harness.model.playerState = 1;
+			harness.video.dispatchEvent(new Event("playing"));
+			return {
+				buffering,
+				writes,
+				paused,
+				resumed: harness.snapshot()
+			};
+		}, state);
+		expect(result.buffering.gate).toBe(1);
+		expect(result.paused.gate).toBe(0);
+		expect(result.resumed.gate).toBe(1);
+		expect(result.resumed.delay).toBe(0);
+		const heard = result.buffering.mediaTime - (state === "drained" ? 0 : .2);
+		expect(result.resumed.mediaTime).toBeCloseTo(state === "manual seek" ? 160 : heard, 6);
+		if (state !== "drained") result.writes.push(heard);
+		if (state === "manual seek") result.writes.push(160);
+		expect(result.resumed.seeks).toEqual(result.writes);
 	});
-	expect(result.buffering.gate).toBe(1);
-	expect(result.paused.gate).toBe(0);
-	expect(result.draining.gate).toBe(0);
-	expect(result.resumed.gate).toBe(1);
-	expect(result.resumed.delay).toBe(.2);
-	expect(result.resumed.seeks).toEqual(result.buffering.seeks);
-});
+}
 for (const completion of ["seeked", "timeout"]) test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
 	await setup();
 	await page.evaluate("harness.end();harness.next();harness.model.clock=10.65;harness.feedIdentity();harness.model.ready=1;harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()");
