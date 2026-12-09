@@ -217,7 +217,7 @@ export async function regressionHarness(modules, order = [
 		return samples.slice(at, at + 2048);
 	};
 	function emitBlock(prefix, native, playbackTime) {
-		const monitor = nodes.find((node) => node.kind === "processor");
+		const monitor = nodes.find((node) => node.kind === "processor" && node.onaudioprocess);
 		if (!monitor?.onaudioprocess) throw new Error("No monitor");
 		monitor.onaudioprocess({
 			playbackTime,
@@ -294,13 +294,15 @@ export async function regressionHarness(modules, order = [
 			}
 		},
 		snapshot() {
+			const nativeGate = nodes.find((n) => n.kind === "gain").gain;
 			return {
 				status: controller.status(),
 				prefixes: nodes.filter((n) => n.kind === "buffer").map((n) => ({
 					started: n.started,
 					stopped: n.stopped
 				})),
-				gate: nodes.find((n) => n.kind === "gain").gain.value,
+				gate: nativeGate.value,
+				pendingNativeOpen: nativeGate.events.some((event) => event.value === 1 && event.at > model.clock),
 				prefixGate: nodes.find((n) => n.kind === "buffer")?.connections[0]?.gain.value,
 				delay: nodes.find((n) => n.kind === "delay").delayTime.value,
 				closes: model.closes,

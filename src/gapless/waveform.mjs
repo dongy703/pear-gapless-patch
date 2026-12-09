@@ -17,7 +17,7 @@ export function inspectWaveform(reference, probe, near, sampleRate) {
 	mean /= probe.length;
 	const centered = Float32Array.from(probe, (value) => value - mean);
 	for (const value of centered) power += value * value;
-	if (power < 2e-5) return;
+	if (power < 2e-5) return { silent: true };
 	const begin = Math.max(0, Math.floor((near - .9) * sampleRate));
 	const end = Math.min(reference.length - probe.length, Math.ceil((near + .9) * sampleRate));
 	if (end < begin) return;

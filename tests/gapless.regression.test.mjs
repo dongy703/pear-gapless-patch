@@ -88,7 +88,19 @@ async function prepareSwitch() {
 	await expect.poll(() => page.evaluate("harness.nodes.some(n=>n.kind==='processor')")).toBe(true);
 	await page.evaluate("harness.feedMatches(0, 1)");
 	expect(await page.evaluate("harness.controller.status().event")).toBe("bridge-start");
-	await page.evaluate("harness.model.clock=7.4;harness.nodes.find(n=>n.kind==='delay').delayTime.value=.2;harness.feedMatches()");
+	await page.evaluate(() => {
+		const interval = 2048 / harness.context.sampleRate;
+		harness.model.clock += .4;
+		harness.model.mediaTime += .4;
+		harness.nodes.find((node) => node.kind === "delay").delayTime.value = .2;
+		for (let i = 0; i < 24; i++) {
+			if (i) {
+				harness.model.clock += interval;
+				harness.model.mediaTime += interval;
+			}
+			harness.feedMatches(0, 1);
+		}
+	});
 	expect(await page.evaluate("harness.controller.status().event")).toBe("handoff-scheduled");
 	expect(await page.evaluate("harness.controller.status().successes")).toBe(0);
 }
@@ -143,24 +155,44 @@ for (const action of [
 		expect(outcome.before.status.successes).toBe(0);
 		expect(outcome.after.mediaTime).toBe(outcome.before.mediaTime);
 		expect(outcome.after.seeks).toHaveLength(outcome.writeCount);
+		expect(outcome.after.delay).toBe(action === "disable" ? 0 : .2);
 	});
 }
-test("pausing at the heard prefix position does not restore the pre-bridge position", async () => {
-	await prepareAlignmentSeek();
-	const result = await page.evaluate(() => {
-		const position = harness.model.mediaTime;
-		harness.model.clock = position - 100;
-		harness.finishSeek();
-		harness.pause();
-		return {
-			position,
-			after: harness.snapshot()
-		};
+for (const audio of ["matching", "wrong source"]) {
+	test(`pausing before fresh alignment verifies the heard position on resume (${audio})`, async () => {
+		await prepareAlignmentSeek();
+		const result = await page.evaluate(() => {
+			const position = harness.model.mediaTime;
+			harness.model.clock = position - 100;
+			harness.finishSeek();
+			harness.pause();
+			return {
+				position,
+				after: harness.snapshot()
+			};
+		});
+		expect(result.after.status.event).toBe("pause-recovery");
+		expect(result.after.prefixes[0].stopped).toBe(true);
+		expect(result.after.gate).toBe(0);
+		expect(result.after.mediaTime).toBe(result.position);
+		expect(result.after.seeks).toHaveLength(1);
+		await page.evaluate(() => {
+			harness.model.paused = false;
+			harness.model.playerState = 1;
+		});
+		await expect.poll(() => page.evaluate("harness.model.seeks.length")).toBe(2);
+		await page.evaluate((wrong) => harness.finishRecovery(wrong), audio === "wrong source");
+		const resumed = await page.evaluate(() => harness.snapshot());
+		expect(resumed.gate).toBe(1);
+		if (audio === "matching") {
+			expect(resumed.status.reason).toBe("native position fallback");
+			expect(resumed.mediaTime).toBeCloseTo(result.position, 1);
+		} else {
+			expect(resumed.status.reason).toBe("native position unverified");
+			expect(resumed.mediaTime).toBeLessThan(101);
+		}
 	});
-	expect(result.after.status.reason).toBe("paused");
-	expect(result.after.mediaTime).toBe(result.position);
-	expect(result.after.seeks).toHaveLength(1);
-});
+}
 test("pausing an aligned prefix preserves the heard position before the native delay", async () => {
 	await prepareAlignmentSeek();
 	const result = await page.evaluate(() => {
@@ -178,36 +210,47 @@ test("pausing an aligned prefix preserves the heard position before the native d
 	expect(result.mediaTime).toBeCloseTo(108.2, 6);
 	expect(result.seeks).toHaveLength(2);
 });
-test("a fresh contradictory block cancels the scheduled handoff before the audio gate opens", async () => {
-	await prepareSwitch();
-	const result = await page.evaluate(() => {
-		harness.model.clock += 2048 / harness.context.sampleRate;
-		harness.feedMatches(.3, 1);
-		harness.model.clock += .1;
-		return harness.snapshot();
+for (const audio of ["different", "silent"]) {
+	test(`fresh ${audio} audio cancels the scheduled handoff before the gate opens`, async () => {
+		await prepareSwitch();
+		const result = await page.evaluate((audio) => {
+			harness.model.clock += 2048 / harness.context.sampleRate;
+			harness.feedMatches(audio === "silent" ? null : .3, 1);
+			harness.model.clock += .1;
+			return harness.snapshot();
+		}, audio);
+		expect(result.gate).toBe(0);
+		expect(result.prefixGate).toBe(1);
+		expect(result.status.active).toBe(true);
+		expect(result.status.successes).toBe(0);
 	});
-	expect(result.gate).toBe(0);
-	expect(result.prefixGate).toBe(1);
-	expect(result.status.active).toBe(true);
-	expect(result.status.successes).toBe(0);
-});
+	test(`fresh ${audio} audio after the gate opens cannot be recorded as success`, async () => {
+		await prepareSwitch();
+		const result = await page.evaluate((audio) => {
+			harness.model.clock += .1;
+			harness.feedMatches(audio === "silent" ? null : .3, 1);
+			return harness.snapshot();
+		}, audio);
+		expect(result.gate).toBe(1);
+		expect(result.delay).toBe(.2);
+		expect(result.prefixes[0].stopped).toBe(true);
+		expect(result.status.reason).toBe("native handoff interrupted");
+		expect(result.status.successes).toBe(0);
+	});
+}
 for (const notification of ["waiting", "poll"]) {
 	test(`buffering after scheduling cancels both gates and allows a fresh handoff (${notification})`, async () => {
 		await prepareSwitch();
-		const atOldSwitch = await page.evaluate((notification) => {
+		await page.evaluate((notification) => {
 			harness.model.clock += .02;
 			harness.model.ready = 2;
 			harness.model.playerState = 3;
 			if (notification === "waiting") harness.video.dispatchEvent(new Event("waiting"));
-			harness.model.clock += .28;
-			return harness.snapshot();
 		}, notification);
-		if (notification === "waiting") {
-			expect(atOldSwitch.gate).toBe(0);
-			expect(atOldSwitch.prefixGate).toBe(1);
-		}
-		await expect.poll(() => page.evaluate("harness.snapshot().gate")).toBe(0);
+		await expect.poll(() => page.evaluate("harness.snapshot().pendingNativeOpen")).toBe(false);
+		await page.evaluate("harness.model.clock+=.28");
 		const restored = await page.evaluate(() => harness.snapshot());
+		expect(restored.gate).toBe(0);
 		expect(restored.prefixGate).toBe(1);
 		expect(restored.status.active).toBe(true);
 		expect(restored.status.successes).toBe(0);
@@ -358,6 +401,49 @@ test("a stall first observed after the audio gate does not reclaim native positi
 	expect(result.after.mediaTime).toBe(result.position);
 	expect(result.after.seeks).toHaveLength(result.writeCount);
 });
+for (const notification of ["waiting", "poll"]) {
+	test(`rebuffering after the audio gate never resumes the prefix (${notification})`, async () => {
+		await prepareSwitch();
+		const before = await page.evaluate((notification) => {
+			harness.model.clock += .1;
+			const state = harness.snapshot();
+			harness.model.ready = 2;
+			harness.model.playerState = 3;
+			harness.model.paused = true;
+			if (notification === "waiting") harness.video.dispatchEvent(new Event("waiting"));
+			return state;
+		}, notification);
+		expect(before.gate).toBe(1);
+		expect(before.prefixGate).toBe(0);
+		expect(before.status.successes).toBe(0);
+		await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(false);
+		const resumed = await page.evaluate(() => {
+			harness.model.clock = 12;
+			harness.model.ready = 4;
+			harness.model.playerState = 1;
+			harness.model.paused = false;
+			return harness.snapshot();
+		});
+		expect(resumed.status.reason).toBe("native handoff interrupted");
+		expect(resumed.status.successes).toBe(0);
+		expect(resumed.gate).toBe(1);
+		expect(resumed.prefixGate).toBe(0);
+		expect(resumed.prefixes[0].stopped).toBe(true);
+		expect(resumed.delay).toBe(before.delay);
+		expect(resumed.mediaTime).toBe(before.mediaTime);
+		expect(resumed.seeks).toEqual(before.seeks);
+		const userSeek = await page.evaluate(() => {
+			harness.model.mediaTime = 160;
+			harness.model.seeking = true;
+			harness.video.dispatchEvent(new Event("seeking"));
+			harness.finishSeek();
+			return harness.snapshot();
+		});
+		expect(userSeek.mediaTime).toBe(160);
+		expect(userSeek.delay).toBe(0);
+		expect(userSeek.seeks).toEqual(before.seeks);
+	});
+}
 for (const completion of ["seeked", "timeout"]) test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
 	await setup();
 	await page.evaluate("harness.end();harness.next();harness.model.clock=10.65;harness.feedIdentity();harness.model.ready=1;harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()");
@@ -593,6 +679,31 @@ for (const action of ["disable", "pause"]) {
 		expect(result.seeks).toEqual([111.2]);
 	});
 }
+test("wall time does not make a short native user seek during buffering look like playback", async () => {
+	await setup();
+	const result = await page.evaluate(() => {
+		harness.end();
+		harness.next();
+		harness.model.clock = 12;
+		harness.nodes.find((node) => node.kind === "buffer").finish();
+		harness.feedIdentity();
+		harness.model.paused = true;
+		harness.model.playerState = 3;
+		harness.finishSeek();
+		const now = performance.now.bind(performance);
+		Object.defineProperty(performance, "now", { value: () => now() + 100 });
+		harness.model.mediaTime += .08;
+		const desired = harness.model.mediaTime;
+		harness.controller.stop();
+		return {
+			desired,
+			after: harness.snapshot()
+		};
+	});
+	expect(result.after.status.active).toBe(false);
+	expect(result.after.mediaTime).toBe(result.desired);
+	expect(result.after.seeks).toEqual([111.2]);
+});
 test("a failed alignment returns to the position before the first automatic seek", async () => {
 	await setup();
 	const original = await page.evaluate(() => {
@@ -799,8 +910,11 @@ test("player PAUSED prevents a recovery seek before video.paused changes", async
 test("an actual pause is honored even while the internal alignment seek is pending", async () => {
 	await prepareAlignmentSeek();
 	await page.evaluate("harness.pause()");
-	expect(await page.evaluate("harness.controller.status().active")).toBe(false);
-	expect(await page.evaluate("harness.snapshot().gate")).toBe(1);
+	const paused = await page.evaluate(() => harness.snapshot());
+	expect(paused.status.event).toBe("pause-recovery");
+	expect(paused.prefixes[0].stopped).toBe(true);
+	expect(paused.gate).toBe(0);
+	expect(paused.seeks).toHaveLength(1);
 });
 async function prepareAlignmentSeek(audioSampleRate = 48e3) {
 	await setup(undefined, audioSampleRate);
