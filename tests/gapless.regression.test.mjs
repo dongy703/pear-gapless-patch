@@ -666,7 +666,12 @@ for (const userSeek of [
 			if (userSeek === "late notification") harness.model.mediaTime = 160;
 			harness.model.playerState = 1;
 			harness.video.dispatchEvent(new Event("play"));
-			if (userSeek === "seek during restore") harness.video.currentTime = 165;
+			let rateDuringSeek;
+			if (userSeek === "seek during restore") {
+				harness.video.playbackRate = 1.25;
+				rateDuringSeek = harness.video.playbackRate;
+				harness.video.currentTime = 165;
+			}
 			if (harness.model.seeking) {
 				harness.model.clock += .01;
 				harness.finishSeek();
@@ -676,13 +681,19 @@ for (const userSeek of [
 				armed,
 				paused,
 				completed,
-				resumed: harness.snapshot()
+				resumed: harness.snapshot(),
+				rateDuringSeek,
+				resumedRate: harness.video.playbackRate
 			};
 		}, userSeek);
 		expect(result.armed.gate).toBe(1);
 		expect(result.paused.gate).toBe(0);
 		expect(result.completed.gate).toBe(0);
 		expect(result.resumed.gate).toBe(1);
+		if (userSeek === "seek during restore") {
+			expect(result.rateDuringSeek).toBe(0);
+			expect(result.resumedRate).toBe(1.25);
+		}
 		expect(result.resumed.mediaTime).toBeCloseTo(userSeek === "none" ? result.before.mediaTime - .2 : userSeek === "different track after reload" ? 180.185 : userSeek === "newer seek after reload" || userSeek === "native seek after replacement starts" || userSeek === "seek during restore" ? 165 : 160, 6);
 	});
 }
