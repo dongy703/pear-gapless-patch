@@ -168,6 +168,8 @@ for (const action of [
 		await prepareController();
 		await page.evaluate((action) => {
 			const h = window.harness;
+			// Keep the launcher outside the preload window while checking cleanup.
+			h.model.position = 140;
 			if (action === "queue") h.model.next = "replacement";
 			if (action === "seek") h.video.dispatchEvent(new Event("seeking"));
 			if (action === "skip") h.model.id = "manual-skip";
@@ -304,16 +306,48 @@ for (const explicitPause of [false, true]) {
 		}
 	});
 }
-for (const pauseMs of [100, 600]) {
-	test(`committed native output resumes from the last audible PCM (${pauseMs}ms pause)`, async () => {
-		const result = await page.evaluate(async ({ modules, pauseMs }) => {
+for (const { pauseMs, variation } of [
+	{
+		pauseMs: 100,
+		variation: undefined
+	},
+	{
+		pauseMs: 600,
+		variation: undefined
+	},
+	{
+		pauseMs: 100,
+		variation: "faster"
+	},
+	{
+		pauseMs: 100,
+		variation: "slower"
+	},
+	{
+		pauseMs: 600,
+		variation: "late pause"
+	},
+	{
+		pauseMs: 80,
+		variation: "rapid resume"
+	}
+]) {
+	test(`committed native output resumes from the last audible PCM (${variation ?? `${pauseMs}ms pause`})`, async () => {
+		const fixture = "http://127.0.0.1/gapless-audio-fixture";
+		await page.route(fixture, (route) => route.fulfill({
+			contentType: "text/html",
+			body: "<title>Gapless PCM fixture</title>"
+		}));
+		await page.goto(fixture);
+		const result = await page.evaluate(async ({ modules, pauseMs, variation }) => {
 			const { checkDelayedNativeStartup } = await import(modules["gapless-startup"]);
-			return (await checkDelayedNativeStartup(modules, false, pauseMs)).pauseContinuity;
+			return (await checkDelayedNativeStartup(modules, false, pauseMs, variation)).pauseContinuity;
 		}, {
 			modules,
-			pauseMs
+			pauseMs,
+			variation
 		});
-		expect(result.silence).toBeLessThan(1e-6);
+		if (variation !== "rapid resume") expect(result.silence).toBeLessThan(1e-6);
 		expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(.045);
 		expect(result.delayAfter).toBe(0);
 	});

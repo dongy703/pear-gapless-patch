@@ -333,6 +333,15 @@ function readNativeResource(video) {
 function sameNativeResource(a, b) {
 	return a.url === b.url && a.provider === b.provider;
 }
+function sampleNativePosition(video, ctx) {
+	return {
+		position: video.currentTime,
+		wallTime: performance.now() / 1e3,
+		audioTime: ctx.currentTime,
+		rate: video.playbackRate,
+		advancing: !video.paused && !video.ended && !video.seeking && video.readyState >= 3
+	};
+}
 function playerPaused(p, video) {
 	const mediaPaused = video.paused && !video.ended;
 	// Buffering and source replacement can pause the media element while the
@@ -412,7 +421,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 		let target;
 		let retained;
 		let pauseTimeWatch;
-		let stalls = [];
+		let motion = [];
 		const controlEvents = [
 			"volumechange",
 			"seeking",
@@ -421,7 +430,8 @@ function createGaplessPlayback(isBlocked = () => false) {
 			"pause",
 			"play",
 			"playing",
-			"waiting"
+			"waiting",
+			"ratechange"
 		];
 		const result = {
 			ctx,
@@ -432,13 +442,21 @@ function createGaplessPlayback(isBlocked = () => false) {
 			setTrack(id) {
 				target = id;
 				retained = undefined;
-				stalls = [];
+				motion = [];
 				pauseTimeWatch?.restore();
 				pauseTimeWatch = undefined;
 			},
-			retain(p) {
-				retained = { resource: readNativeResource(video) };
-				updateRetained(p);
+			retain(p, cursor, event) {
+				retained = {
+					resource: readNativeResource(video),
+					cursor
+				};
+				motion = [{
+					at: ctx.currentTime - delay.delayTime.value,
+					rate: 1
+				}];
+				pauseTimeWatch = watchMediaTime(video, () => result.release());
+				updateRetained(p, event);
 			},
 			refresh() {
 				result.update();
@@ -460,23 +478,42 @@ function createGaplessPlayback(isBlocked = () => false) {
 				if (output === result) output = undefined;
 			}
 		};
-		function trackStall(now) {
-			const last = stalls.at(-1);
-			if (video.paused || video.readyState < 3) {
-				if (!last || last.until != null) stalls.push({ from: now });
-			} else if (last && last.until == null) last.until = now;
-			stalls = stalls.filter((stall) => (stall.until ?? now) > now - delay.delayTime.value);
+		function audioEventTime(now, event) {
+			if (!event?.isTrusted) return now;
+			const elapsed = Math.max(0, performance.now() - event.timeStamp) / 1e3;
+			return now - elapsed;
+		}
+		function trackMotion(position, previous, event) {
+			const now = position.audioTime;
+			const last = motion.at(-1);
+			const rate = position.advancing ? position.rate : 0;
+			if (last.rate !== rate) {
+				let at = audioEventTime(now, event);
+				if (!event && !position.advancing && previous?.advancing && previous.rate > 0) {
+					const played = Math.max(0, position.position - previous.position);
+					const elapsed = played / previous.rate;
+					at = Math.min(now, previous.audioTime + elapsed);
+				}
+				motion.push({
+					at: Math.max(last.at, at),
+					rate
+				});
+			}
+			const start = now - delay.delayTime.value;
+			while (motion.length > 1 && motion[1].at <= start) motion.shift();
 		}
 		function pauseOutput(now) {
 			const start = now - delay.delayTime.value;
-			// Already drained parts of a stalled input contribute no unheard media.
-			const stalled = stalls.reduce((seconds, { from, until }) => seconds + Math.max(0, (until ?? now) - Math.max(start, from)), 0);
-			const queued = Math.max(0, now - start - stalled) * video.playbackRate;
+			// Only media that entered the delay during this window is still unheard.
+			const queued = motion.reduce((seconds, { at, rate }, i) => {
+				const duration = Math.max(0, (motion[i + 1]?.at ?? now) - Math.max(start, at));
+				const mediaDuration = duration * rate;
+				return seconds + mediaDuration;
+			}, 0);
 			const heard = Math.max(0, video.currentTime - queued);
 			gate.gain.cancelScheduledValues(now);
 			gate.gain.setValueAtTime(0, now);
 			delay.delayTime.value = 0;
-			pauseTimeWatch = watchMediaTime(video, () => result.release());
 			return {
 				heard,
 				settled: queued < 1 / ctx.sampleRate
@@ -493,6 +530,10 @@ function createGaplessPlayback(isBlocked = () => false) {
 				try {
 					if (pauseTimeWatch?.isWatching()) pauseTimeWatch.write(pause.heard);
 					else video.currentTime = pause.heard;
+					// With the delay retired, native pause/seeking supplies silence. Arm
+					// the route before the first new PCM, even if seeked dispatch lags.
+					const renderQuantum = 128 / ctx.sampleRate;
+					gate.gain.setValueAtTime(1, ctx.currentTime + renderQuantum);
 				} catch {
 					result.release();
 				}
@@ -500,7 +541,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			}
 			return false;
 		}
-		function updateRetained(p) {
+		function updateRetained(p, event) {
 			if (!retained) return;
 			const id = p.getVideoData?.()?.video_id;
 			if (video.seeking && !retained.pause?.seek || video.readyState === 0 || !sameNativeResource(retained.resource, readNativeResource(video)) || id && target && id !== target) {
@@ -508,9 +549,23 @@ function createGaplessPlayback(isBlocked = () => false) {
 				return;
 			}
 			const paused = playerPaused(p, video);
-			if (!retained.pause && !paused) {
-				trackStall(ctx.currentTime);
-				return;
+			if (!retained.pause?.seek && !retained.pause?.settled) {
+				const position = sampleNativePosition(video, ctx);
+				const previous = retained.cursor;
+				if (previous) {
+					const elapsed = Math.max(position.wallTime - previous.wallTime, position.audioTime - previous.audioTime);
+					const advance = position.position - previous.position;
+					const possible = previous.advancing || position.advancing ? elapsed * Math.max(previous.rate, position.rate) : 0;
+					if (advance < -seekTolerance || advance > possible + seekTolerance) {
+						result.release();
+						return;
+					}
+				}
+				retained.cursor = position;
+				if (!retained.pause) {
+					trackMotion(position, previous, event);
+					if (!paused) return;
+				}
 			}
 			const pause = retained.pause ??= pauseOutput(ctx.currentTime);
 			if (pause.seek) {
@@ -526,12 +581,24 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (event.type === "volumechange") result.update();
 			else if (retained) {
 				const pause = retained.pause;
+				if (event.type === "ratechange" && !pause) {
+					const last = motion.at(-1);
+					if (last.rate > 0) motion.push({
+						at: Math.max(last.at, audioEventTime(ctx.currentTime, event)),
+						rate: video.playbackRate
+					});
+					return;
+				}
 				if (event.type === "seeking") {
 					if (pause?.seek && !pause.seek.sawSeeking && atSeekTarget(video.currentTime, pause.heard)) pause.seek.sawSeeking = true;
 					else result.release();
 					return;
 				}
 				if (event.type === "emptied") {
+					result.release();
+					return;
+				}
+				if (event.type === "seeked" && !pause?.seek) {
 					result.release();
 					return;
 				}
@@ -548,7 +615,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 					pause.settled = true;
 				}
 				const p = document.querySelector("#movie_player");
-				if (p) updateRetained(p);
+				if (p) updateRetained(p, event);
 			}
 		}
 		for (const type of controlEvents) video.addEventListener(type, onControl);
@@ -642,6 +709,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 		let seekDone = false, terminal = false;
 		let handoffCompleted = false;
 		let nativeOutputStarted = false;
+		let nativeGateCursor;
 		const alignedWindows = [];
 		let lastAlignedBlock;
 		let sampleRate = 6e3, stride = 1;
@@ -945,13 +1013,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			});
 		}
 		function readNativePosition() {
-			return {
-				position: video.currentTime,
-				wallTime: performance.now() / 1e3,
-				audioTime: ctx.currentTime,
-				rate: video.playbackRate,
-				advancing: !video.paused && !video.ended && !video.seeking && video.readyState >= 3
-			};
+			return sampleNativePosition(video, ctx);
 		}
 		function positionStillOwned(position) {
 			if (pendingSeek) return ownsSeek();
@@ -1258,12 +1320,13 @@ function createGaplessPlayback(isBlocked = () => false) {
 		function observeNativeOutput() {
 			// The Web Audio clock controls the gates. Bookkeeping can run later,
 			// but the controller relinquishes position ownership at the gate time.
-			if (handoff && ctx.currentTime >= handoff.at) {
+			if (!nativeOutputStarted && handoff && ctx.currentTime >= handoff.at) {
+				nativeGateCursor = nativeSeek?.cursor;
 				nativeOutputStarted = true;
 				nativeSeek = undefined;
 			}
 		}
-		function invalidateAlignment() {
+		function invalidateAlignment(event) {
 			analysisReady = false;
 			sourceEvidence = undefined;
 			if (recovery?.probe) recovery.probe.verifiedAt = undefined;
@@ -1273,7 +1336,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (!handoff) return;
 			observeNativeOutput();
 			if (nativeOutputStarted) {
-				stop("native handoff interrupted");
+				stop("native handoff interrupted", event);
 				return;
 			}
 			const now = ctx.currentTime;
@@ -1437,7 +1500,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (!Number.isFinite(songTime) || Math.abs(heard - alignedThrough) > recent || Math.abs(songTime - delay - heard) > recent) return;
 			return position.position + heard - songTime;
 		}
-		function pauseTransition() {
+		function pauseTransition(event) {
 			if (recovery?.paused) return;
 			observeNativeOutput();
 			const position = readNativePosition();
@@ -1446,7 +1509,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				// until we can listen at the heard position. Stop the audible prefix
 				// now and verify the resume point when the user starts playback again.
 				startRecovery(true);
-			} else stop("paused");
+			} else stop("paused", event);
 		}
 		function heardPrefixPosition() {
 			return Math.min(clip?.duration ?? 0, Math.max(0, ctx.currentTime - bridgeAt));
@@ -1462,15 +1525,16 @@ function createGaplessPlayback(isBlocked = () => false) {
 		function shouldStopForPause() {
 			return bridging ? playerPaused(p, video) : video.paused && !video.ended;
 		}
-		const onMedia = ({ type }) => {
+		const onMedia = (event) => {
+			const { type } = event;
 			const track = label(p.getVideoData?.()?.video_id);
 			syncNativeResource();
 			if (type === "emptied") {
 				if (pendingSeek && !ownsSeek()) retireNativeOperations();
-				else invalidateAlignment();
+				else invalidateAlignment(event);
 				return;
 			}
-			if (type === "waiting") invalidateAlignment();
+			if (type === "waiting") invalidateAlignment(event);
 			if (type === "seeking") {
 				if (!pendingSeek || pendingSeek.sawSeeking || !ownsSeek()) {
 					stop("external seek");
@@ -1479,16 +1543,16 @@ function createGaplessPlayback(isBlocked = () => false) {
 				pendingSeek.sawSeeking = true;
 			}
 			if (type === "ratechange" && video.playbackRate !== 1) {
-				stop("playback rate changed");
+				stop("playback rate changed", event);
 				return;
 			}
 			// Honor an actual player pause without confusing media startup/buffering
 			// with a user request to stop the independently playing prefix.
 			if (type === "pause" && shouldStopForPause() && (track === "current" || track === "next" && bridging)) {
-				pauseTransition();
+				pauseTransition(event);
 				return;
 			}
-			if (type === "pause" && bridging) invalidateAlignment();
+			if (type === "pause" && bridging) invalidateAlignment(event);
 			if (type === "ended" && track === "current" && ended == null) {
 				ended = time();
 				try {
@@ -1515,7 +1579,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 		const onVolume = () => {
 			output?.update();
 		};
-		function stop(reason) {
+		function stop(reason, event) {
 			if (terminal) return;
 			terminal = true;
 			observeNativeOutput();
@@ -1537,7 +1601,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			video.removeEventListener("seeked", onSeeked);
 			video.removeEventListener("volumechange", onVolume);
 			if (output) {
-				if (nativeOutputStarted && reason !== "external seek" && reason !== "native player changed" && reason !== "queue changed" && reason !== "disabled") output.retain(p);
+				if (nativeOutputStarted && reason !== "external seek" && reason !== "native player changed" && reason !== "queue changed" && reason !== "disabled") output.retain(p, nativeGateCursor, event);
 				else output.release();
 			}
 			try {
