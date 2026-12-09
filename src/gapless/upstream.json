@@ -1,7 +1,7 @@
 {
   "repository": "pear-devs/pear-desktop",
   "pullRequest": 4878,
-  "commit": "0e114dcd27276a97c8561af08344b2789782cc34",
+  "commit": "fb87d9b15effd3216394f96f1c76bfb6cc4569bc",
   "files": [
     {
       "source": "src/plugins/gapless-playback/audio-graph.ts",
@@ -29,9 +29,9 @@
     },
     {
       "source": "src/plugins/gapless-playback/controller.ts",
-      "sourceSha256": "14c61f8fe91655563e4c0c2f93ece15b7dab1614fec2665b72cfb427908322c9",
+      "sourceSha256": "e3dbf4eab04e574ef4a08fd61ef105dd24cdaa84fc9674eca538dfb7b03b47fd",
       "destination": "src/gapless/controller.mjs",
-      "sha256": "1ee1a89cffd9a07bf347a297ec9f4825acec5a8d803bb984a23b11d04fd52028"
+      "sha256": "3f5897ffd0b97f2c6904c690ab60d4ac0374554a17c650507a866b7c963febef"
     },
     {
       "source": "tests/fixtures/gapless-ump.ts",
@@ -47,9 +47,9 @@
     },
     {
       "source": "tests/fixtures/gapless-regression.ts",
-      "sourceSha256": "210ac76409ac11690987fd027106a24459004dbba8d345621f675d122f584b4b",
+      "sourceSha256": "fc7eb7679e1e569d518bde4c9d4543f19834f5b2e9d72a9a7c406ad769fb138c",
       "destination": "tests/fixtures/gapless-regression.mjs",
-      "sha256": "297419ddcae3e7991b4a9dfcfe2e0aa8ed3ebe22f5b3a7ca87f9e2745c072dbf"
+      "sha256": "9b17c2fcc5c296f311e2b1c5fad0b8eac8d3569c8a72dae856e9b5e333151614"
     },
     {
       "source": "tests/fixtures/gapless-cleanup.ts",
@@ -59,9 +59,9 @@
     },
     {
       "source": "tests/fixtures/gapless-startup.ts",
-      "sourceSha256": "a5c7cac18e1b9034642bcde41ee176c6e3c36d06c479835a36631cbe8b2cfed4",
+      "sourceSha256": "1470bb0caf939e687fdb21600e7baa5540582e551abd6120a62ec2b79678d6a0",
       "destination": "tests/fixtures/gapless-startup.mjs",
-      "sha256": "368ec2b3fff63382ac48b482f7b8331104276e114dc21f1b89a8a0d1d0ecd644"
+      "sha256": "429fc2531d206baaaf72414796a24a20d765d22af6c3837e8ee1da6e65ea162d"
     },
     {
       "source": "tests/gapless.unit.test.ts",
@@ -72,16 +72,16 @@
     },
     {
       "source": "tests/gapless.regression.test.ts",
-      "sourceSha256": "1fcc259a1b201773d0a0db85f0c0237b51ffd4a4681f19a675d0a4c96d5d7d55",
+      "sourceSha256": "f2e53169d2ef4817c2d8d6439c8fca6ad86dfb46d159125ef7106a0aa6155534",
       "destination": "tests/gapless.regression.test.mjs",
-      "sha256": "96375911ecec04b464c481b918990d408b56d1ae2bb55498b95d599bedf2781f",
+      "sha256": "0e503ce583cc3617af39029f81e74ebfad59107372835d173c09c8f9882f554b",
       "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
     },
     {
       "source": "tests/gapless.electron.test.ts",
-      "sourceSha256": "767ee72e84479d616ce837bc86bac40c5b307fc5fca1cb83158e26f9017afa4f",
+      "sourceSha256": "e329b70fc6ed5d65389b104d3618d09e03f90e546316dde22a559d8e38ed6ed3",
       "destination": "tests/gapless.electron.test.mjs",
-      "sha256": "daa55507a05d7ee4d51f90fb4baaab0584c2f727edb301c273a4aef536c808cc",
+      "sha256": "145dadca6cc336b7592eb23638b5bf4598204fd7cae77aa510411a9582cfab62",
       "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
     }
   ],

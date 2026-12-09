@@ -597,6 +597,195 @@ for (const state of [
 		expect(result.resumed.seeks).toEqual(result.writes);
 	});
 }
+for (const userSeek of [
+	"none",
+	"late notification",
+	"while held",
+	"reload while held"
+]) {
+	test(`a logical re-pause preserves the resumed position (${userSeek})`, async () => {
+		await prepareSwitch();
+		const result = await page.evaluate((userSeek) => {
+			harness.model.clock += .3;
+			harness.nodes.find((node) => node.kind === "buffer").finish();
+			const before = harness.snapshot();
+			harness.model.playerState = 2;
+			harness.video.dispatchEvent(new Event("pause"));
+			harness.model.playerState = 1;
+			harness.video.dispatchEvent(new Event("play"));
+			harness.video.dispatchEvent(new Event("seeking"));
+			harness.model.clock += .01;
+			const armed = harness.snapshot();
+			harness.model.playerState = 2;
+			harness.video.dispatchEvent(new Event("pause"));
+			const paused = harness.snapshot();
+			harness.finishSeek();
+			if (userSeek === "while held" || userSeek === "reload while held") {
+				harness.video.currentTime = 160;
+				harness.finishSeek();
+			}
+			if (userSeek === "reload while held") {
+				harness.model.paused = true;
+				harness.model.ready = 0;
+				harness.video.dispatchEvent(new Event("emptied"));
+				harness.model.ready = 1;
+				harness.video.dispatchEvent(new Event("seeked"));
+				harness.model.ready = 4;
+				harness.model.paused = false;
+				harness.video.dispatchEvent(new Event("playing"));
+			}
+			const completed = harness.snapshot();
+			if (userSeek === "late notification") harness.model.mediaTime = 160;
+			harness.model.playerState = 1;
+			harness.video.dispatchEvent(new Event("play"));
+			return {
+				before,
+				armed,
+				paused,
+				completed,
+				resumed: harness.snapshot()
+			};
+		}, userSeek);
+		expect(result.armed.gate).toBe(1);
+		expect(result.paused.gate).toBe(0);
+		expect(result.completed.gate).toBe(0);
+		expect(result.resumed.gate).toBe(1);
+		expect(result.resumed.mediaTime).toBeCloseTo(userSeek === "none" ? result.before.mediaTime - .2 : 160, 6);
+	});
+}
+test("a delegated media setter cannot release the next output after its watcher is retired", async () => {
+	await prepareSwitch();
+	await page.evaluate(() => {
+		harness.model.clock += .3;
+		harness.nodes.find((node) => node.kind === "buffer").finish();
+		const prior = Object.getOwnPropertyDescriptor(harness.video, "currentTime");
+		Object.defineProperty(harness.video, "currentTime", {
+			configurable: true,
+			get: () => prior.get.call(harness.video),
+			set: (value) => prior.set.call(harness.video, value)
+		});
+		harness.model.mediaTime = 274;
+		harness.model.playerTime = 174;
+	});
+	await expect.poll(() => page.evaluate("harness.controller.status().event")).toBe("ready");
+	const result = await page.evaluate(() => {
+		const start = harness.model.clock;
+		const writes = harness.model.seeks.length;
+		harness.end();
+		harness.model.id = "C";
+		harness.model.currentSrc = "fixture:c";
+		harness.model.mediaTime = 200;
+		harness.model.playerTime = 0;
+		harness.model.clock = start + 5.9;
+		harness.feedIdentity();
+		return {
+			writes,
+			after: harness.snapshot()
+		};
+	});
+	expect(result.after.seeks).toHaveLength(result.writes + 1);
+	expect(result.after.status.active).toBe(true);
+	expect(result.after.gate).toBe(0);
+});
+test("rates are captured before post-gate handoff bookkeeping", async () => {
+	await prepareSwitch();
+	const result = await page.evaluate(() => {
+		harness.model.clock += .1;
+		harness.model.mediaTime += .1;
+		harness.video.playbackRate = 2;
+		harness.model.clock += .13;
+		harness.model.mediaTime += .26;
+		harness.video.playbackRate = 1;
+		const before = harness.snapshot();
+		harness.pause();
+		return {
+			before,
+			paused: harness.snapshot()
+		};
+	});
+	expect(result.before.status.successes).toBe(0);
+	expect(result.before.gate).toBe(1);
+	expect(result.paused.mediaTime).toBeCloseTo(result.before.mediaTime - .33, 6);
+	expect(result.paused.gate).toBe(0);
+});
+test("a brief faster rate cannot disguise a completed user seek as playback", async () => {
+	await prepareSwitch();
+	const result = await page.evaluate(() => {
+		harness.model.clock += .3;
+		harness.nodes.find((node) => node.kind === "buffer").finish();
+		const writes = [...harness.model.seeks];
+		harness.model.playerState = 2;
+		harness.video.dispatchEvent(new Event("pause"));
+		harness.video.playbackRate = 4;
+		harness.model.clock += .01;
+		harness.video.playbackRate = 1;
+		harness.model.clock += .07;
+		harness.model.mediaTime += .29;
+		const requested = harness.model.mediaTime;
+		harness.pause();
+		return {
+			requested,
+			writes,
+			paused: harness.snapshot()
+		};
+	});
+	expect(result.paused.mediaTime).toBe(result.requested);
+	expect(result.paused.seeks).toEqual(result.writes);
+});
+test("a late stop event preceding an observed resumption cannot start pause recovery", async () => {
+	await prepareSwitch();
+	await page.evaluate(() => {
+		harness.model.clock += .3;
+		harness.nodes.find((node) => node.kind === "buffer").finish();
+		harness.model.clock += .169;
+		harness.model.mediaTime += .054;
+	});
+	const beforePoll = await page.evaluate(() => harness.model.readinessReads);
+	await expect.poll(() => page.evaluate("harness.model.readinessReads")).toBeGreaterThan(beforePoll);
+	const result = await page.evaluate(() => {
+		harness.model.clock += .011;
+		harness.model.mediaTime += .011;
+		harness.model.playerState = 2;
+		harness.model.paused = true;
+		const position = harness.model.mediaTime;
+		harness.timedEvent("pause", 180);
+		const stale = harness.snapshot();
+		harness.timedEvent("playing", 65);
+		harness.timedEvent("pause", 0);
+		return {
+			position,
+			stale,
+			paused: harness.snapshot()
+		};
+	});
+	expect(result.stale.mediaTime).toBe(result.position);
+	expect(result.paused.mediaTime).toBeCloseTo(result.position - .085, 2);
+});
+test("pause polling before queued media events preserves the last audible position", async () => {
+	await prepareSwitch();
+	const position = await page.evaluate(() => {
+		harness.model.clock += .3;
+		harness.nodes.find((node) => node.kind === "buffer").finish();
+		harness.model.clock += .7;
+		harness.model.mediaTime += .2;
+		harness.model.playerState = 2;
+		harness.model.paused = true;
+		return harness.model.mediaTime;
+	});
+	await expect.poll(() => page.evaluate("harness.snapshot().gate")).toBe(0);
+	const result = await page.evaluate(() => {
+		const parked = harness.snapshot();
+		harness.timedEvent("pause", 700);
+		harness.timedEvent("playing", 200);
+		harness.timedEvent("pause", 0);
+		return {
+			parked,
+			corrected: harness.snapshot()
+		};
+	});
+	expect(result.parked.mediaTime).toBe(position);
+	expect(result.corrected.mediaTime).toBeCloseTo(position - .2, 2);
+});
 for (const completion of ["seeked", "timeout"]) test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
 	await setup();
 	await page.evaluate("harness.end();harness.next();harness.model.clock=10.65;harness.feedIdentity();harness.model.ready=1;harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()");

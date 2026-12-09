@@ -30,6 +30,25 @@ export async function regressionHarness(modules, order = [
 	const player = document.createElement("div");
 	player.id = "movie_player";
 	const video = document.createElement("video");
+	const listeners = new Map();
+	const addEvent = video.addEventListener.bind(video);
+	const removeEvent = video.removeEventListener.bind(video);
+	const addMediaEvent = (type, listener, options) => {
+		if (listener) {
+			const current = listeners.get(type) ?? new Set();
+			current.add(listener);
+			listeners.set(type, current);
+		}
+		addEvent(type, listener, options);
+	};
+	const removeMediaEvent = (type, listener, options) => {
+		if (listener) listeners.get(type)?.delete(listener);
+		removeEvent(type, listener, options);
+	};
+	Object.defineProperties(video, {
+		addEventListener: { value: addMediaEvent },
+		removeEventListener: { value: removeMediaEvent }
+	});
 	player.append(video);
 	document.body.append(player);
 	const queue = document.createElement("div");
@@ -244,6 +263,17 @@ export async function regressionHarness(modules, order = [
 		pause() {
 			model.paused = true;
 			video.dispatchEvent(new Event("pause"));
+		},
+		timedEvent(type, ageMs) {
+			const event = {
+				type,
+				isTrusted: true,
+				timeStamp: performance.now() - ageMs
+			};
+			for (const listener of [...listeners.get(type) ?? []]) {
+				if (typeof listener === "function") listener.call(video, event);
+				else listener.handleEvent(event);
+			}
 		},
 		finishSeek() {
 			model.seeking = false;

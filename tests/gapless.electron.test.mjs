@@ -324,6 +324,14 @@ for (const { pauseMs, variation } of [
 		variation: "slower"
 	},
 	{
+		pauseMs: 100,
+		variation: "batched rates"
+	},
+	{
+		pauseMs: 150,
+		variation: "batched pauses"
+	},
+	{
 		pauseMs: 600,
 		variation: "late pause"
 	},
