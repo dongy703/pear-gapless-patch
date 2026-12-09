@@ -586,7 +586,7 @@ for (const state of [
 			};
 		}, state);
 		expect(result.buffering.gate).toBe(1);
-		expect(result.paused.gate).toBe(state === "late seek notification" ? 1 : 0);
+		expect(result.paused.gate).toBe(0);
 		expect(result.resumed.gate).toBe(1);
 		if (state === "rapid resume") expect(result.beforeSeeked.gate).toBe(1);
 		expect(result.resumed.delay).toBe(0);
@@ -601,7 +601,10 @@ for (const userSeek of [
 	"none",
 	"late notification",
 	"while held",
-	"reload while held"
+	"reload while held",
+	"newer seek after reload",
+	"seek during restore",
+	"different track after reload"
 ]) {
 	test(`a logical re-pause preserves the resumed position (${userSeek})`, async () => {
 		await prepareSwitch();
@@ -620,11 +623,11 @@ for (const userSeek of [
 			harness.video.dispatchEvent(new Event("pause"));
 			const paused = harness.snapshot();
 			harness.finishSeek();
-			if (userSeek === "while held" || userSeek === "reload while held") {
+			if (userSeek !== "none" && userSeek !== "late notification") {
 				harness.video.currentTime = 160;
 				harness.finishSeek();
 			}
-			if (userSeek === "reload while held") {
+			if (userSeek === "reload while held" || userSeek === "newer seek after reload" || userSeek === "seek during restore" || userSeek === "different track after reload") {
 				harness.model.paused = true;
 				harness.model.ready = 0;
 				harness.video.dispatchEvent(new Event("emptied"));
@@ -632,12 +635,28 @@ for (const userSeek of [
 				harness.video.dispatchEvent(new Event("seeked"));
 				harness.model.ready = 4;
 				harness.model.paused = false;
+				if (userSeek === "different track after reload") {
+					harness.model.id = "C";
+					harness.model.currentSrc = "fixture:c";
+					harness.model.mediaTime = 180;
+				}
 				harness.video.dispatchEvent(new Event("playing"));
+				if (userSeek === "newer seek after reload") {
+					harness.video.currentTime = 165;
+					harness.finishSeek();
+				}
+				harness.model.clock += .185;
+				harness.model.mediaTime += .185;
 			}
 			const completed = harness.snapshot();
 			if (userSeek === "late notification") harness.model.mediaTime = 160;
 			harness.model.playerState = 1;
 			harness.video.dispatchEvent(new Event("play"));
+			if (userSeek === "seek during restore") harness.video.currentTime = 165;
+			if (harness.model.seeking) {
+				harness.model.clock += .01;
+				harness.finishSeek();
+			}
 			return {
 				before,
 				armed,
@@ -650,7 +669,7 @@ for (const userSeek of [
 		expect(result.paused.gate).toBe(0);
 		expect(result.completed.gate).toBe(0);
 		expect(result.resumed.gate).toBe(1);
-		expect(result.resumed.mediaTime).toBeCloseTo(userSeek === "none" ? result.before.mediaTime - .2 : 160, 6);
+		expect(result.resumed.mediaTime).toBeCloseTo(userSeek === "none" ? result.before.mediaTime - .2 : userSeek === "different track after reload" ? 180.185 : userSeek === "newer seek after reload" || userSeek === "seek during restore" ? 165 : 160, 6);
 	});
 }
 test("a delegated media setter cannot release the next output after its watcher is retired", async () => {

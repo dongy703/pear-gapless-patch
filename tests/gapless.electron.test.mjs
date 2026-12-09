@@ -360,6 +360,34 @@ for (const { pauseMs, variation } of [
 		expect(result.delayAfter).toBe(0);
 	});
 }
+for (const { variation, selected } of [{
+	variation: "held reload",
+	selected: 115
+}, {
+	variation: "newer held seek",
+	selected: 118.25
+}]) {
+	test(`same-track reload resumes audible PCM at the user's ${selected}s seek`, async () => {
+		const fixture = "http://127.0.0.1/gapless-audio-fixture";
+		await page.route(fixture, (route) => route.fulfill({
+			contentType: "text/html",
+			body: "<title>Gapless seek PCM fixture</title>"
+		}));
+		await page.goto(fixture);
+		const result = await page.evaluate(async ({ modules, variation }) => {
+			const { checkDelayedNativeStartup } = await import(modules["gapless-startup"]);
+			return (await checkDelayedNativeStartup(modules, false, 80, variation)).pauseContinuity;
+		}, {
+			modules,
+			variation
+		});
+		expect(result.selected).toBe(selected);
+		expect(result.beforeResume - selected).toBeGreaterThan(.15);
+		expect(result.silence).toBeLessThan(1e-6);
+		expect(result.firstAudioAt).toBeGreaterThanOrEqual(result.resumeAt - .01);
+		expect(Math.abs(result.firstResumed - selected)).toBeLessThan(.015);
+	});
+}
 for (const [outcome, preparationDelay] of [
 	["pause", 0],
 	["rate", 0],

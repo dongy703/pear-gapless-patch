@@ -51,7 +51,7 @@ function watchMediaProperty(video, property, onWrite) {
 	let observing = true;
 	const observedSet = function(value) {
 		set.call(this, value);
-		if (this === video && observing) onWrite();
+		if (this === video && observing) onWrite(value);
 	};
 	try {
 		Object.defineProperty(video, property, {
@@ -285,16 +285,26 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			}
 			return false;
 		}
-		function releasePositionControl() {
+		function releasePositionControl(position, reloading = false) {
 			const p = document.querySelector("#movie_player");
-			if (!retained || !p || !retained.releaseOnResume && video.paused && video.readyState > 0 || !playerPaused(p, video)) {
+			const id = p?.getVideoData?.()?.video_id;
+			const sameTrack = id === target || !id && !!retained?.heldPosition;
+			const requested = sameTrack && position != null && Number.isFinite(position) ? Math.max(0, position) : undefined;
+			if (!retained || !p || !retained.heldPosition && requested == null && video.paused && video.readyState > 0 || !playerPaused(p, video)) {
 				result.release();
 				return;
 			}
 			// Once held, only the player's resume may release the mute. A replacement
 			// resource can be paused at loadedmetadata and then start playing again.
-			if (retained.releaseOnResume) return;
-			retained.releaseOnResume = true;
+			if (retained.heldPosition) {
+				if (requested != null) retained.heldPosition.position = requested;
+				if (reloading) retained.heldPosition.reloading = true;
+				return;
+			}
+			retained.heldPosition = {
+				position: requested,
+				reloading
+			};
 			retained.pause = undefined;
 			retained.pendingPause = undefined;
 			const now = ctx.currentTime;
@@ -302,11 +312,57 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			gate.gain.setValueAtTime(0, now);
 			delay.delayTime.value = 0;
 		}
+		function resumeHeldPosition(p, retainedOutput, held, event) {
+			const resource = readNativeResource(video);
+			if (event?.type === "emptied" || video.readyState === 0 || !sameNativeResource(retainedOutput.resource, resource)) {
+				held.reloading = true;
+				retainedOutput.resource = resource;
+			} else if (event?.type === "playing") held.reloading = false;
+			const id = p.getVideoData?.()?.video_id;
+			if (id && id !== target) held.position = undefined;
+			// Startup seeks belong to the new resource. A subsequent live native
+			// seek can supersede the saved selection, as can an explicit JS write.
+			if (id === target && !held.reloading && video.seeking && event?.type === "seeking") held.position = video.currentTime;
+			if (playerPaused(p, video)) {
+				held.resumeDeadline = undefined;
+				return;
+			}
+			if (held.position == null) {
+				result.release();
+				return;
+			}
+			held.resumeDeadline ??= performance.now() + recoveryTimeoutMs;
+			if (id === target && video.readyState > 0 && !video.seeking) {
+				if (Math.abs(video.currentTime - held.position) <= 128 / ctx.sampleRate) {
+					result.release();
+					return;
+				}
+				const pause = {
+					heard: held.position,
+					settled: false
+				};
+				retainedOutput.heldPosition = undefined;
+				retainedOutput.pause = pause;
+				if (restoreHeardPosition(pause)) return;
+				retainedOutput.pause = undefined;
+				retainedOutput.heldPosition = held;
+			}
+			if (performance.now() >= held.resumeDeadline) result.release();
+		}
 		function updateRetained(p, event) {
 			if (!retained) return;
+			if (retained.heldPosition) {
+				resumeHeldPosition(p, retained, retained.heldPosition, event);
+				return;
+			}
 			const id = p.getVideoData?.()?.video_id;
-			if (retained.releaseOnResume || video.seeking && !retained.pause?.seek || video.readyState === 0 || !sameNativeResource(retained.resource, readNativeResource(video)) || id && target && id !== target) {
-				releasePositionControl();
+			const resourceChanged = video.readyState === 0 || !sameNativeResource(retained.resource, readNativeResource(video));
+			if (resourceChanged || id && target && id !== target) {
+				releasePositionControl(undefined, resourceChanged);
+				return;
+			}
+			if (video.seeking && !retained.pause?.seek) {
+				releasePositionControl(video.currentTime);
 				return;
 			}
 			const paused = playerPaused(p, video);
@@ -322,7 +378,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 					const clockAllowance = clockDifference * Math.max(previous.rate, position.rate);
 					const possible = previous.advancing || position.advancing ? rateElapsed(previous.audioTime, position.audioTime) + clockAllowance : 0;
 					if (advance < -seekTolerance || advance > possible + seekTolerance) {
-						releasePositionControl();
+						releasePositionControl(position.position);
 						return;
 					}
 				}
@@ -383,8 +439,13 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		function onControl(event) {
 			if (event.type === "volumechange") result.update();
 			else if (retained) {
-				if (retained.releaseOnResume || event.type === "emptied") {
-					releasePositionControl();
+				if (retained.heldPosition) {
+					const p = document.querySelector("#movie_player");
+					if (p) updateRetained(p, event);
+					return;
+				}
+				if (event.type === "emptied") {
+					releasePositionControl(undefined, true);
 					return;
 				}
 				const pause = retained.pause;
@@ -394,11 +455,11 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				}
 				if (event.type === "seeking") {
 					if (pause?.seek && !pause.seek.sawSeeking && atSeekTarget(video.currentTime, pause.seek.target)) pause.seek.sawSeeking = true;
-					else releasePositionControl();
+					else releasePositionControl(video.currentTime);
 					return;
 				}
 				if (event.type === "seeked" && !pause?.seek) {
-					releasePositionControl();
+					releasePositionControl(video.currentTime);
 					return;
 				}
 				if (event.type === "seeked" && pause?.seek && !video.seeking) {
@@ -407,7 +468,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 					const advance = video.currentTime - pause.seek.target;
 					const maxAdvance = elapsed * video.playbackRate;
 					if (!atSeekTarget(video.currentTime, pause.seek.target) && (video.paused || advance < 0 || advance > maxAdvance + seekTolerance)) {
-						releasePositionControl();
+						releasePositionControl(video.currentTime);
 						return;
 					}
 					pause.seek = undefined;
