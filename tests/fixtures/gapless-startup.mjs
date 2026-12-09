@@ -17,13 +17,14 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const model = {
 		id: "A",
 		state: 1,
-		loading: false
+		loading: false,
+		hasTrackId: true
 	};
-	const seekBeforePlaying = variation === "seek before playing" || variation === "seek before playing without startup seek";
-	const heldReload = seekBeforePlaying || variation === "held reload" || variation === "newer held seek";
+	const seekBeforePlaying = variation === "seek before playing" || variation === "seek before playing without startup seek" || variation === "seek during startup" || variation === "seek without track id";
+	const heldReload = seekBeforePlaying || variation === "held reload" || variation === "newer held seek" || variation === "fragment startup";
 	const nativeDuration = seekBeforePlaying ? 173 : heldReload ? 123 : 12;
 	Object.assign(player, {
-		getVideoData: () => ({ video_id: model.id }),
+		getVideoData: () => ({ video_id: model.hasTrackId ? model.id : undefined }),
 		getPlayerState: () => model.state,
 		getDuration: () => model.id === "A" ? 200 : nativeDuration,
 		getCurrentTime: () => model.id === "A" ? 174 + video.currentTime : video.currentTime,
@@ -162,21 +163,37 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			const seekCompleted = nextEvent("seeked");
 			nativeSeek.call(video, selected);
 			await seekCompleted;
-			video.load();
+			if (variation === "fragment startup") video.src = urls[1] + "#t=15";
+			else video.load();
 			video.addEventListener("playing", () => playingAfterReload++);
 			const startupEvent = variation === "seek before playing without startup seek" ? "loadedmetadata" : "seeked";
 			const startupComplete = nextEvent(startupEvent);
 			// The same source's native startup seek must not replace the user anchor.
-			if (startupEvent === "seeked") nativeSeek.call(video, selected - .35);
+			if (startupEvent === "seeked" && variation !== "fragment startup") nativeSeek.call(video, selected - .35);
 			if (seekBeforePlaying) {
-				await startupComplete;
-				const newestSeekComplete = nextEvent("seeked");
-				selected = 168;
-				nativeSeek.call(video, selected);
-				await newestSeekComplete;
+				if (variation === "seek during startup") {
+					video.addEventListener("seeking", () => {
+						if (!video.seeking || Math.abs(video.currentTime - 114.65) > .01) return;
+						selected = 168;
+						nativeSeek.call(video, selected);
+					}, {
+						capture: true,
+						once: true
+					});
+					await startupComplete;
+					if (selected !== 168) throw Error("The user seek did not overlap the startup seek");
+				} else {
+					await startupComplete;
+					const newestSeekComplete = nextEvent("seeked");
+					if (variation === "seek without track id") model.hasTrackId = false;
+					selected = 168;
+					nativeSeek.call(video, selected);
+					await newestSeekComplete;
+					model.hasTrackId = true;
+				}
 			} else {
 				await video.play();
-				await until(() => !video.seeking && video.currentTime >= 115.18, "Reload did not advance while paused");
+				await until(() => !video.seeking && video.currentTime >= (variation === "fragment startup" ? 15.18 : 115.18), "Reload did not advance while paused");
 			}
 			if (variation === "newer held seek") {
 				selected = 118.25;

@@ -637,11 +637,6 @@ for (const userSeek of [
 				harness.model.ready = 4;
 				harness.model.paused = false;
 				if (userSeek === "native seek after replacement starts") harness.model.currentSrc = "fixture:b-replacement";
-				if (userSeek === "different track after reload") {
-					harness.model.id = "C";
-					harness.model.currentSrc = "fixture:c";
-					harness.model.mediaTime = 180;
-				}
 				harness.video.dispatchEvent(new Event("playing"));
 				if (userSeek === "newer seek after reload") {
 					harness.video.currentTime = 165;
@@ -652,6 +647,17 @@ for (const userSeek of [
 					harness.model.seeking = true;
 					harness.video.dispatchEvent(new Event("seeking"));
 					harness.finishSeek();
+				}
+				if (userSeek === "different track after reload") {
+					harness.model.id = "";
+					harness.model.mediaTime = 165;
+					harness.model.seeking = true;
+					harness.video.dispatchEvent(new Event("seeking"));
+					harness.finishSeek();
+					harness.model.id = "C";
+					harness.model.currentSrc = "fixture:c";
+					harness.model.mediaTime = 180;
+					harness.video.dispatchEvent(new Event("playing"));
 				}
 				harness.model.clock += .185;
 				harness.model.mediaTime += .185;
