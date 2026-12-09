@@ -1,6 +1,6 @@
 # Reviewed gapless engine
 
-These JavaScript modules mirror the local source for [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878) at `cf558c560c80297325d7a8bd5774bef90e5416fd`. `upstream.json` records the canonical source commit and the hashes of all 13 ported engine, fixture and test files. The source project's Vite transformer removes the TypeScript types, and the relative module imports use `.mjs`.
+These JavaScript modules mirror [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878) at `9a1716e9b9c9a40be6119968daf54f61e973bb89`. `upstream.json` records the canonical source commit and the hashes of all 13 ported engine, fixture and test files. The source project's Vite transformer removes the TypeScript types, and the relative module imports use `.mjs`.
 
 - `audio-graph.mjs`: per-source native delay/gate/bus routing.
 - `ump.mjs`: incremental, bounded UMP parser with track/header isolation.
@@ -18,6 +18,6 @@ The private payload enables its engine directly rather than adding the upstream 
 
 During native startup and buffering, the media element can be paused while the player still intends to play. The engine keeps the prefix audible for known playing and buffering states. It follows an explicit player PAUSED state even when the element emits no second pause event. The browser fixture exercises a delayed native handoff and an explicit pause during loading as two separate cases.
 
-The resume path temporarily holds the native playback rate at zero while a saved-position seek settles. It opens the gate before restoring the user's rate. A newer user seek takes priority, and a same-track resource reload retains a confirmed user selection. In the 225 ms delayed-notification PCM cases, held output was silent and the first sample matched the selected 115 s or 118.25 s position. The local baseline passed 163 upstream and 165 packaged cases. Each run used one retry for an existing timing-sensitive test. Those two tests passed their separate reruns.
+The resume path temporarily holds the native playback rate at zero while a saved-position seek settles. It opens the gate before restoring the user's rate. A newer user seek takes priority, and a same-track resource reload retains a confirmed user selection. In the 225 ms delayed-notification PCM cases, held output was silent and the first sample matched the selected 115 s or 118.25 s position. The 114.650 s return case passed all 24 trials with six workers. All 178 private tests and all 53 Electron tests in each checkout passed with retries disabled.
 
 The analyzer uses deprecated-but-supported ScriptProcessorNode. Undocumented player/UMP APIs, source replacement, unsupported formats and failed alignment can cause fallback. A fallback may include a loading pause. Offline regression success is not proof of universal gapless playback or new live-account/long-run listening validation.

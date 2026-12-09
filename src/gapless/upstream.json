@@ -1,7 +1,7 @@
 {
   "repository": "pear-devs/pear-desktop",
   "pullRequest": 4878,
-  "commit": "cf558c560c80297325d7a8bd5774bef90e5416fd",
+  "commit": "9a1716e9b9c9a40be6119968daf54f61e973bb89",
   "files": [
     {
       "source": "src/plugins/gapless-playback/audio-graph.ts",
@@ -29,9 +29,9 @@
     },
     {
       "source": "src/plugins/gapless-playback/controller.ts",
-      "sourceSha256": "91d1d98b9a8501f17fe519dac32e675af8e00237fb1dd2bd0f3c15f4b34dfc6c",
+      "sourceSha256": "19b44f12682fd9b02a03394497dfec86976b2fbda9ca1e4da33d530d116849c9",
       "destination": "src/gapless/controller.mjs",
-      "sha256": "2f3f99d8aa88484826c947d7c63267a0ddb647ca30c255e2d5c8a731ce798c46"
+      "sha256": "f395bf0e02a2ddc681d585197d5a07493d823fdac095f5feebe6b79c1529aa48"
     },
     {
       "source": "tests/fixtures/gapless-ump.ts",
@@ -59,9 +59,9 @@
     },
     {
       "source": "tests/fixtures/gapless-startup.ts",
-      "sourceSha256": "1f07d1b24353d901735e0becd7a5b5c2bbb04fa258bc66ff34ceac0ec3c40304",
+      "sourceSha256": "4a0e5791bcf07839248ed485fecb5872211ea664a70a630d767172a4ffe989e1",
       "destination": "tests/fixtures/gapless-startup.mjs",
-      "sha256": "2d3986e56d789963901ecd7e3e72a74d1f95cf464b0d9d04837c8967255293cd"
+      "sha256": "205cd7aada032e4162b056c091c23d635e872fac1e8d77f4ee8f35f7633efe5a"
     },
     {
       "source": "tests/gapless.unit.test.ts",
@@ -72,16 +72,16 @@
     },
     {
       "source": "tests/gapless.regression.test.ts",
-      "sourceSha256": "eb8c0ab8a374571f71dd92eb5bbd81168e19c11da3dc452a74d182ac81047b9d",
+      "sourceSha256": "b259ca513dec37583f640b2a6018e1913f972bf605bdf1ab55e03f96aef482fe",
       "destination": "tests/gapless.regression.test.mjs",
-      "sha256": "164edcc8051d64b4ec767c77fddee654a55c72e8d44e61a8ae15b9df97ab75c3",
+      "sha256": "2e38701c075189d1749be79120b6c6fd33663e001de84f326ee69048483612d9",
       "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
     },
     {
       "source": "tests/gapless.electron.test.ts",
-      "sourceSha256": "2a158570a48f7d32301cf87f518cc2309b6fb4881271c93548635e98bcde9e04",
+      "sourceSha256": "5ada2c388ab1f03171128b4709c4da5375aab231f7b772b83d55e7aaf398cace",
       "destination": "tests/gapless.electron.test.mjs",
-      "sha256": "8455519747d5018462ae728694402f13965834d4268033f7a630b7438fd0d4fa",
+      "sha256": "da623f4cd2fd001309fc667c5c4bd1e3fdf7852e5510ccd3d31213ca290d1b33",
       "adaptation": "JavaScript modules and private source paths; test behavior unchanged"
     }
   ],

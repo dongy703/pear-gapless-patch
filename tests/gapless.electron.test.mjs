@@ -306,6 +306,40 @@ for (const explicitPause of [false, true]) {
 		}
 	});
 }
+for (const variation of [
+	"player pause before native pause",
+	"seek during player pause",
+	"seek on resume from player pause",
+	"rate change during player pause"
+]) {
+	test(`player pause mutes the prefix and native PCM (${variation})`, async () => {
+		const fixture = "http://127.0.0.1/gapless-audio-fixture";
+		await page.route(fixture, (route) => route.fulfill({
+			contentType: "text/html",
+			body: "<title>Gapless logical pause PCM fixture</title>"
+		}));
+		await page.goto(fixture);
+		const result = await page.evaluate(async ({ modules, variation }) => {
+			const { checkDelayedNativeStartup } = await import(modules["gapless-startup"]);
+			return (await checkDelayedNativeStartup(modules, false, undefined, variation)).pauseBeforeNativePause;
+		}, {
+			modules,
+			variation
+		});
+		expect(result.prefixWasActive).toBe(true);
+		expect(result.nativeWasPlaying).toBe(true);
+		expect(result.mutedBlocks).toBeGreaterThan(20);
+		expect(result.audibleSamples).toBe(0);
+		expect(result.resumed).toBe(true);
+		expect(result.rateAfterResume).toBe(variation === "rate change during player pause" ? 1.5 : 1);
+		if (variation === "seek during player pause") expect(result.firstResumed).toBeCloseTo(4.25, 2);
+		if (variation === "seek on resume from player pause") {
+			expect(result.firstResumed).toBeCloseTo(4.75, 2);
+			expect(result.audibleBlock).toBeGreaterThanOrEqual(result.completionBlock);
+		}
+		if (variation === "rate change during player pause") expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(.08);
+	});
+}
 for (const { pauseMs, variation } of [
 	{
 		pauseMs: 100,
@@ -336,6 +370,22 @@ for (const { pauseMs, variation } of [
 		variation: "late pause"
 	},
 	{
+		pauseMs: 55,
+		variation: "pause with a stale event timestamp"
+	},
+	{
+		pauseMs: 100,
+		variation: "zero-delay player pause"
+	},
+	{
+		pauseMs: 100,
+		variation: "zero-delay player pause without native pause"
+	},
+	{
+		pauseMs: 100,
+		variation: "zero-delay player pause with a seek on resume"
+	},
+	{
 		pauseMs: 80,
 		variation: "rapid resume"
 	}
@@ -356,7 +406,12 @@ for (const { pauseMs, variation } of [
 			variation
 		});
 		if (variation !== "rapid resume") expect(result.silence).toBeLessThan(1e-6);
-		expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(.045);
+		if (variation === "zero-delay player pause with a seek on resume") {
+			expect(result.firstResumed).toBeCloseTo(9.25, 2);
+			expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.completionBlock);
+		} else {
+			expect(Math.abs(result.firstResumed - result.lastHeard)).toBeLessThan(.045);
+		}
 		expect(result.delayAfter).toBe(0);
 	});
 }
@@ -372,6 +427,26 @@ for (const { variation, selected } of [
 	{
 		variation: "held reload superseded during seek",
 		selected: 118.25
+	},
+	{
+		variation: "held reload superseded without track id",
+		selected: 118.25
+	},
+	{
+		variation: "held reload after paused seek completion",
+		selected: 118.25
+	},
+	{
+		variation: "held reload first seek without track id",
+		selected: 115
+	},
+	{
+		variation: "held reload restarted during seek",
+		selected: 115
+	},
+	{
+		variation: "held reload replaced by another track",
+		selected: 0
 	},
 	{
 		variation: "newer held seek",
@@ -426,7 +501,7 @@ for (const { variation, selected } of [
 		selected: 115
 	}
 ]) {
-	test(`same-track reload resumes audible PCM at the user's ${selected}s seek (${variation})`, async () => {
+	test(`reload resumes audible PCM at ${selected}s (${variation})`, async () => {
 		const fixture = "http://127.0.0.1/gapless-audio-fixture";
 		await page.route(fixture, (route) => route.fulfill({
 			contentType: "text/html",
@@ -448,6 +523,8 @@ for (const { variation, selected } of [
 			expect(result.playsBeforeResume).toBe(0);
 			expect(result.pausedBeforeResume).toBe(true);
 			expect(result.beforeResume).toBeCloseTo(173, 6);
+		} else if (variation === "held reload replaced by another track") {
+			expect(result.beforeResume).toBeGreaterThan(115.15);
 		} else if (selected === 168 || selected === 114.65 || selected === 0) {
 			expect(result.playsBeforeResume).toBe(0);
 			expect(result.pausedBeforeResume).toBe(true);
@@ -456,18 +533,29 @@ for (const { variation, selected } of [
 			const fragmentPosition = variation === "repeated fragment startup" ? 25 : 15;
 			expect(result.beforeResume).toBeGreaterThan(fragmentPosition);
 			expect(result.beforeResume).toBeLessThan(fragmentPosition + 1);
-		} else if (variation === "held reload superseded during seek") {
+		} else if (variation === "held reload first seek without track id") {
+			expect(result.beforeResume).toBeGreaterThan(.15);
+			expect(result.beforeResume).toBeLessThan(1);
+		} else if (variation.startsWith("held reload superseded") || variation === "held reload after paused seek completion") {
 			expect(result.beforeResume).toBeGreaterThan(115.15);
 			expect(result.beforeResume).toBeLessThan(selected);
 		} else expect(result.beforeResume - selected).toBeGreaterThan(.15);
 		expect(result.silence).toBeLessThan(1e-6);
 		expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.resumeBlock);
-		if (variation === "held reload with delayed seeked" || variation === "held reload superseded during seek") {
+		if (variation === "held reload with delayed seeked" || variation.startsWith("held reload superseded")) {
 			expect(result.completionBlock).toBeGreaterThan(result.resumeBlock);
 			expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.completionBlock);
 			expect(result.positionWhileNotificationDelayed).toBeCloseTo(selected, 6);
-			expect(result.playbackRateAfterResume).toBe(1);
 		}
+		if (variation === "held reload after paused seek completion") {
+			expect(result.pauseAfterSeek).toEqual({
+				position: selected,
+				rate: 0,
+				trusted: true
+			});
+			expect(result.firstAudibleBlock).toBeGreaterThanOrEqual(result.completionBlock);
+		}
+		expect(result.playbackRateAfterResume).toBe(1);
 		expect(Math.abs(result.firstResumed - selected)).toBeLessThan(.015);
 	});
 }

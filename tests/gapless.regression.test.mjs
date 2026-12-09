@@ -821,7 +821,7 @@ test("a brief faster rate cannot disguise a completed user seek as playback", as
 	expect(result.paused.mediaTime).toBe(result.requested);
 	expect(result.paused.seeks).toEqual(result.writes);
 });
-test("a late stop event preceding an observed resumption cannot start pause recovery", async () => {
+test("a late stop event mutes the current pause without using its stale position", async () => {
 	await prepareSwitch();
 	await page.evaluate(() => {
 		harness.model.clock += .3;
@@ -847,6 +847,7 @@ test("a late stop event preceding an observed resumption cannot start pause reco
 			paused: harness.snapshot()
 		};
 	});
+	expect(result.stale.gate).toBe(0);
 	expect(result.stale.mediaTime).toBe(result.position);
 	expect(result.paused.mediaTime).toBeCloseTo(result.position - .085, 2);
 });
@@ -1333,10 +1334,10 @@ test("player PAUSED prevents a recovery seek before video.paused changes", async
 		harness.model.playerState = 2;
 		harness.model.ready = 4;
 	});
-	await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(false);
+	await expect.poll(() => page.evaluate("harness.controller.status().event")).toBe("pause-recovery");
 	expect(await page.evaluate("harness.video.paused")).toBe(false);
 	expect(await page.evaluate("harness.model.seeks")).toEqual([]);
-	expect(await page.evaluate("harness.controller.status().reason")).toBe("paused");
+	expect(await page.evaluate("harness.snapshot().gate")).toBe(0);
 });
 test("an actual pause is honored even while the internal alignment seek is pending", async () => {
 	await prepareAlignmentSeek();
