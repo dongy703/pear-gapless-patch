@@ -11,8 +11,11 @@ export async function regressionHarness(modules, order = [
 		id: "A",
 		order,
 		paused: false,
+		ended: false,
+		currentSrc: "fixture:a",
 		playerState: undefined,
 		ready: 4,
+		seekableStart: 0,
 		seekableEnd: 300,
 		seekableReads: 0,
 		seeking: false,
@@ -36,6 +39,14 @@ export async function regressionHarness(modules, order = [
 			configurable: true,
 			get: () => model.paused
 		},
+		ended: {
+			configurable: true,
+			get: () => model.ended
+		},
+		currentSrc: {
+			configurable: true,
+			get: () => model.currentSrc
+		},
 		readyState: {
 			configurable: true,
 			get: () => model.ready
@@ -45,8 +56,8 @@ export async function regressionHarness(modules, order = [
 			get: () => {
 				model.seekableReads++;
 				return {
-					length: model.seekableEnd > 0 ? 1 : 0,
-					start: () => 0,
+					length: model.seekableEnd > model.seekableStart ? 1 : 0,
+					start: () => model.seekableStart,
 					end: () => model.seekableEnd
 				};
 			}
@@ -206,6 +217,8 @@ export async function regressionHarness(modules, order = [
 		},
 		next() {
 			model.id = "B";
+			model.currentSrc = "fixture:b";
+			model.ended = false;
 			model.mediaTime = 100;
 		},
 		pause() {
@@ -216,7 +229,7 @@ export async function regressionHarness(modules, order = [
 			model.seeking = false;
 			video.dispatchEvent(new Event("seeked"));
 		},
-		feedMatches(nativeOffset = 0, count = 24) {
+		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock) {
 			const monitor = nodes.find((n) => n.kind === "processor");
 			if (!monitor?.onaudioprocess) throw new Error("No monitor");
 			const stride = Math.max(1, Math.round(audioSampleRate / 6e3));
@@ -225,7 +238,10 @@ export async function regressionHarness(modules, order = [
 			const probe = samples.slice(at, at + 2048);
 			const nativeAt = at + toFrame(nativeOffset ?? 0);
 			const native = nativeOffset === null ? new Float32Array(probe.length) : samples.slice(nativeAt, nativeAt + 2048);
-			for (let i = 0; i < count; i++) monitor.onaudioprocess({ inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native } });
+			for (let i = 0; i < count; i++) monitor.onaudioprocess({
+				playbackTime,
+				inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native }
+			});
 		},
 		snapshot() {
 			return {

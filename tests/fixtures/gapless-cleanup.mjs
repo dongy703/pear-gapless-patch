@@ -21,6 +21,7 @@ export async function checkAnalysisCleanup(modules, outcome, preparationDelay = 
 		seeks: 0
 	};
 	Object.defineProperties(video, {
+		currentSrc: { get: () => `fixture:${model.id}` },
 		paused: { get: () => model.paused },
 		readyState: { get: () => 4 },
 		seeking: { get: () => model.seeking },
