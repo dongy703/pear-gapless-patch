@@ -388,6 +388,18 @@ for (const { variation, selected } of [
 	{
 		variation: "fragment startup",
 		selected: 115
+	},
+	{
+		variation: "return to startup position",
+		selected: 114.65
+	},
+	{
+		variation: "seek before startup position is observed",
+		selected: 168
+	},
+	{
+		variation: "clamped startup position",
+		selected: 115
 	}
 ]) {
 	test(`same-track reload resumes audible PCM at the user's ${selected}s seek (${variation})`, async () => {
@@ -405,10 +417,14 @@ for (const { variation, selected } of [
 			variation
 		});
 		expect(result.selected).toBe(selected);
-		if (selected === 168) {
+		if (variation === "clamped startup position") {
 			expect(result.playsBeforeResume).toBe(0);
 			expect(result.pausedBeforeResume).toBe(true);
-			expect(result.beforeResume).toBeCloseTo(168, 6);
+			expect(result.beforeResume).toBeCloseTo(173, 6);
+		} else if (selected === 168 || selected === 114.65) {
+			expect(result.playsBeforeResume).toBe(0);
+			expect(result.pausedBeforeResume).toBe(true);
+			expect(result.beforeResume).toBeCloseTo(selected, 6);
 		} else if (variation === "fragment startup") {
 			expect(result.beforeResume).toBeGreaterThan(15);
 			expect(result.beforeResume).toBeLessThan(16);
