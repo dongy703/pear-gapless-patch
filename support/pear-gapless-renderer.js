@@ -516,10 +516,11 @@ function createGaplessPlayback(isBlocked = () => false) {
 		const parts = new Map();
 		let seekAt;
 		let pendingSeek;
-		let nativeSeekOrigin;
+		let nativeSeek;
 		let mediaTimeWatch;
 		let seekDone = false, terminal = false;
 		let handoffCompleted = false;
+		let nativeOutputStarted = false;
 		const alignedWindows = [];
 		let lastAlignedBlock;
 		let sampleRate = 6e3, stride = 1;
@@ -527,8 +528,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 		let analysis;
 		let monitor, splitter;
 		let merger, mutedSink, bridgeGate;
-		let switchAt;
-		let pendingHandoff;
+		let handoff;
 		let recovery;
 		let analysisReady = false;
 		let lastAnalysisBlock = -Infinity;
@@ -822,8 +822,39 @@ function createGaplessPlayback(isBlocked = () => false) {
 				if (pendingSeek || recovery || video.readyState >= 1 && label(p.getVideoData()?.video_id) === "next") stop("external seek");
 			});
 		}
+		function readNativePosition() {
+			return {
+				position: video.currentTime,
+				wallTime: performance.now() / 1e3,
+				audioTime: ctx.currentTime,
+				rate: video.playbackRate
+			};
+		}
+		function positionStillOwned(position) {
+			if (pendingSeek) return ownsSeek();
+			if (!nativeSeek) return true;
+			if (video.seeking) return false;
+			const previous = nativeSeek.cursor;
+			const elapsed = Math.max(0, position.wallTime - previous.wallTime, position.audioTime - previous.audioTime);
+			const advance = position.position - previous.position;
+			const tolerance = Math.max(.04, analysisInterval);
+			const played = elapsed * Math.max(previous.rate, position.rate);
+			// A native seek can complete before its queued event, including writes
+			// from browser controls that bypass the element's JavaScript setter.
+			return advance >= -tolerance && advance <= played + tolerance;
+		}
+		function observeNativePosition() {
+			if (!nativeSeek && !pendingSeek) return true;
+			const position = readNativePosition();
+			if (!positionStillOwned(position)) {
+				stop("external seek");
+				return false;
+			}
+			if (nativeSeek) nativeSeek.cursor = position;
+			return true;
+		}
 		function seekNative(target) {
-			if (!output || terminal || pendingSeek || !nativeConfirmed) return false;
+			if (!output || terminal || pendingSeek || !nativeConfirmed || nativeOutputStarted || !observeNativePosition()) return false;
 			if (shouldStopForPause()) {
 				stop("paused");
 				return false;
@@ -839,13 +870,16 @@ function createGaplessPlayback(isBlocked = () => false) {
 				sawSeeking: false
 			};
 			try {
-				if (nativeResource) nativeSeekOrigin ??= {
+				const cursor = readNativePosition();
+				if (nativeResource) nativeSeek ??= {
 					resource: nativeResource,
-					position: video.currentTime
+					origin: cursor.position,
+					cursor
 				};
 				watchNativeSeek();
 				if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(mediaTarget);
 				else video.currentTime = mediaTarget;
+				if (nativeSeek) nativeSeek.cursor = readNativePosition();
 				return true;
 			} catch {
 				stop("native seek unavailable");
@@ -855,12 +889,10 @@ function createGaplessPlayback(isBlocked = () => false) {
 		function compare({ inputBuffer, playbackTime }) {
 			if (terminal) return;
 			syncNativeResource();
-			if (pendingSeek && !ownsSeek()) {
-				stop("external seek");
-				return;
-			}
+			observeNativeOutput();
+			if (!observeNativePosition()) return;
 			const ready = observeNativeReadiness();
-			if (switchAt != null || pendingSeek || !output || !clip || !bridgeGate || !ready) return;
+			if (pendingSeek || !output || !clip || !bridgeGate || !ready || handoff && ctx.currentTime >= handoff.at) return;
 			if (drainOnResume) {
 				drainOnResume = false;
 				const queuedAnalysis = 2 * analysisInterval;
@@ -906,6 +938,12 @@ function createGaplessPlayback(isBlocked = () => false) {
 				nativeConfirmed = false;
 				invalidateAlignment();
 			}
+			if (handoff) {
+				// Until the gate opens, reject a newer, clearly misaligned block.
+				// Queued copies of the last aligned prefix block provide no evidence.
+				if (a && b && lastAlignedBlock && advancesByBlock(lastAlignedBlock.prefix, a.at) && Math.abs(b.at - a.at) >= .0015 * sampleRate) invalidateAlignment();
+				return;
+			}
 			if (!a || !b) return;
 			const delta = (b.at - a.at) / sampleRate;
 			if (Math.abs(delta) < .0015) {
@@ -922,15 +960,18 @@ function createGaplessPlayback(isBlocked = () => false) {
 					native: b.at
 				};
 				if (alignedWindows.length < 24 || near < 5 || near + .22 >= clip.duration) return;
-				switchAt = ctx.currentTime + .075;
-				bridgeGate.gain.setValueAtTime(0, switchAt);
-				output.gate.gain.setValueAtTime(1, switchAt);
-				pendingHandoff = {
-					differenceMs: Math.round(delta * 1e4) / 10,
-					handoffEpoch: Date.now() + 75,
-					quality: Math.round(Math.min(a.quality, b.quality) * 100)
+				const at = ctx.currentTime + .075;
+				handoff = {
+					at,
+					diagnostic: {
+						differenceMs: Math.round(delta * 1e4) / 10,
+						handoffEpoch: Date.now() + 75,
+						quality: Math.round(Math.min(a.quality, b.quality) * 100)
+					}
 				};
-				add("handoff-scheduled", pendingHandoff);
+				bridgeGate.gain.setValueAtTime(0, at);
+				output.gate.gain.setValueAtTime(1, at);
+				add("handoff-scheduled", handoff.diagnostic);
 				return;
 			}
 			alignedWindows.length = 0;
@@ -940,7 +981,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (requestedDelay >= 0 && requestedDelay < 1) {
 				output.delay.delayTime.value = requestedDelay;
 				lastAdjust = ctx.currentTime;
-			} else if (delta < 0 && near + 1 < clip.duration) {
+			} else if (!nativeOutputStarted && delta < 0 && near + 1 < clip.duration) {
 				seekAt = time();
 				seekDone = false;
 				output.delay.delayTime.value = 0;
@@ -970,7 +1011,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			};
 		}
 		function startAlignmentSeek(near) {
-			if (!output || !clip || seekAt != null || near + .8 >= clip.duration) return false;
+			if (!output || !clip || nativeOutputStarted || seekAt != null || near + .8 >= clip.duration) return false;
 			seekAt = time();
 			lastAdjust = ctx.currentTime;
 			output.delay.delayTime.value = 0;
@@ -1032,7 +1073,8 @@ function createGaplessPlayback(isBlocked = () => false) {
 			source.onended = () => {
 				if (terminal) return;
 				syncNativeResource();
-				if (switchAt != null && ctx.currentTime >= switchAt && nativeReady()) completeHandoff();
+				observeNativeOutput();
+				if (handoff && ctx.currentTime >= handoff.at && nativeReady()) completeHandoff();
 				else reconcileNative();
 			};
 			bridging = true;
@@ -1046,7 +1088,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (terminal || handoffCompleted) return;
 			handoffCompleted = true;
 			state.successes++;
-			add("native-handoff", pendingHandoff);
+			add("native-handoff", handoff?.diagnostic);
 			stop("waveform transition complete");
 		}
 		function readNativeResource() {
@@ -1073,6 +1115,14 @@ function createGaplessPlayback(isBlocked = () => false) {
 			analysisReady = ready;
 			return ready;
 		}
+		function observeNativeOutput() {
+			// The Web Audio clock controls the gates. Bookkeeping can run later,
+			// but the controller relinquishes position ownership at the gate time.
+			if (handoff && ctx.currentTime >= handoff.at) {
+				nativeOutputStarted = true;
+				nativeSeek = undefined;
+			}
+		}
 		function invalidateAlignment() {
 			analysisReady = false;
 			sourceEvidence = undefined;
@@ -1080,19 +1130,19 @@ function createGaplessPlayback(isBlocked = () => false) {
 			alignedWindows.length = 0;
 			lastAlignedBlock = undefined;
 			if (monitor) drainOnResume = true;
-			if (switchAt == null) return;
+			if (!handoff) return;
+			observeNativeOutput();
 			const now = ctx.currentTime;
 			bridgeGate?.gain.cancelScheduledValues(now);
 			bridgeGate?.gain.setValueAtTime(1, now);
 			output?.gate.gain.cancelScheduledValues(now);
 			output?.gate.gain.setValueAtTime(0, now);
-			switchAt = undefined;
-			pendingHandoff = undefined;
+			handoff = undefined;
 		}
 		function retireNativeOperations() {
 			nativeConfirmed = false;
 			pendingSeek = undefined;
-			nativeSeekOrigin = undefined;
+			nativeSeek = undefined;
 			seekAt = undefined;
 			seekDone = false;
 			corrections = 0;
@@ -1116,17 +1166,21 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (terminal || recovery || !output) return;
 			// A newer seek can supersede ours without a second `seeking` event.
 			// Never use prefix recovery to overwrite that newer playback position.
-			if (pendingSeek && !ownsSeek() || video.seeking && !pendingSeek) {
+			if (video.seeking && !pendingSeek) {
 				stop("external seek");
 				return;
 			}
+			if (!observeNativePosition()) return;
 			if (shouldStopForPause()) {
 				stop("paused");
 				return;
 			}
-			recovery = { heard: Math.min(clip?.duration ?? 0, Math.max(0, ctx.currentTime - bridgeAt)) };
-			switchAt = undefined;
-			pendingHandoff = undefined;
+			if (nativeOutputStarted) {
+				stop("native playback resumed");
+				return;
+			}
+			recovery = { heard: heardPrefixPosition() };
+			handoff = undefined;
 			output.gate.gain.cancelScheduledValues(ctx.currentTime);
 			output.gate.gain.setValueAtTime(0, ctx.currentTime);
 			output.delay.delayTime.value = 0;
@@ -1166,7 +1220,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				return;
 			}
 			const { heard } = recovery;
-			if (!nativeSeekOrigin && Math.abs(nativeTime - heard) <= analysisInterval) {
+			if (!nativeSeek && Math.abs(nativeTime - heard) <= analysisInterval) {
 				if (nativeReady()) stop("native position fallback");
 				return;
 			}
@@ -1189,25 +1243,45 @@ function createGaplessPlayback(isBlocked = () => false) {
 			releasePlayableNative(recovery, nativeTime >= heard);
 		}
 		function restoreNativePosition(reason) {
-			const origin = nativeSeekOrigin;
-			if (!origin || handoffCompleted || reason === "native position fallback" || reason === "external seek" || !sameNativeResource(origin.resource, readNativeResource()) || p.querySelector("video") !== video || label(p.getVideoData()?.video_id) !== "next" || video.seeking && !ownsSeek()) return;
-			// Repair all uncommitted seeks in this resource, including the initial
-			// alignment seek if a common intro had led us to the wrong position.
+			const transaction = nativeSeek;
+			if (!transaction || nativeOutputStarted || reason === "native position fallback" || reason === "external seek" || !sameNativeResource(transaction.resource, readNativeResource()) || p.querySelector("video") !== video || label(p.getVideoData()?.video_id) !== "next") return;
+			const position = readNativePosition();
+			if (!positionStillOwned(position)) return;
+			let target = transaction.origin;
+			if (!recovery?.probe && nativeConfirmed) {
+				const heard = heardPrefixPosition();
+				const songTime = p.getCurrentTime();
+				if (Math.abs(songTime - heard) <= analysisInterval) return;
+				// The bridge may already have played this part of the track. A fresh
+				// aligned block can translate that audible position across the delay.
+				const lastMatch = lastAlignedBlock ? lastAlignedBlock.prefix / sampleRate : -Infinity;
+				const alignedThrough = lastMatch + analysisInterval;
+				const recent = Math.max(.2, 4 * analysisInterval);
+				const delay = output?.delay.delayTime.value ?? 0;
+				if (!pendingSeek && Math.abs(heard - alignedThrough) <= recent && Math.abs(songTime - delay - heard) <= recent) {
+					target = position.position + heard - songTime;
+				}
+			}
+			if (atSeekTarget(position.position, target)) return;
 			try {
 				const ranges = video.seekable;
 				for (let i = 0; i < ranges.length; i++) {
-					if (origin.position < ranges.start(i) || origin.position > ranges.end(i)) continue;
-					if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(origin.position);
-					else video.currentTime = origin.position;
+					if (target < ranges.start(i) || target > ranges.end(i)) continue;
+					if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(target);
+					else video.currentTime = target;
 					break;
 				}
 			} catch {}
+		}
+		function heardPrefixPosition() {
+			return Math.min(clip?.duration ?? 0, Math.max(0, ctx.currentTime - bridgeAt));
 		}
 		function releasePlayableNative(request, positionReached = false) {
 			if (nativePlayable()) {
 				const now = time();
 				request.playableDeadline ??= now + recoveryTimeoutMs;
-				if (positionReached || now >= request.playableDeadline) stop("native position unavailable");
+				if (positionReached && Math.abs(p.getCurrentTime() - request.heard) <= analysisInterval) stop("native position fallback");
+				else if (positionReached || now >= request.playableDeadline) stop("native position unavailable");
 			}
 		}
 		function shouldStopForPause() {
@@ -1276,6 +1350,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			// Let those blocks drain before using them for another correction.
 			lastAdjust = ctx.currentTime;
 			pendingSeek = undefined;
+			if (nativeSeek) nativeSeek.cursor = readNativePosition();
 		};
 		const onVolume = () => {
 			output?.update();
@@ -1283,8 +1358,9 @@ function createGaplessPlayback(isBlocked = () => false) {
 		function stop(reason) {
 			if (terminal) return;
 			terminal = true;
+			observeNativeOutput();
 			restoreNativePosition(reason);
-			nativeSeekOrigin = undefined;
+			nativeSeek = undefined;
 			pendingSeek = undefined;
 			mediaTimeWatch?.restore();
 			if (!handoffCompleted) {
@@ -1347,10 +1423,12 @@ function createGaplessPlayback(isBlocked = () => false) {
 			}
 			if (output) output.refresh();
 			syncNativeResource();
-			if (pendingSeek && !ownsSeek() || recovery && video.seeking && !pendingSeek) {
+			observeNativeOutput();
+			if (recovery && video.seeking && !pendingSeek) {
 				stop("external seek");
 				return;
 			}
+			if (!observeNativePosition()) return;
 			if (track === "other" && p.getVideoData?.()?.video_id) {
 				stop("queue changed");
 				output?.release();
@@ -1377,7 +1455,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				return;
 			}
 			if (bridging) observeNativeReadiness();
-			if (switchAt != null && ctx.currentTime >= switchAt + .12) {
+			if (handoff && ctx.currentTime >= handoff.at + .12) {
 				completeHandoff();
 				return;
 			}
