@@ -15,6 +15,7 @@ export async function regressionHarness(modules, order = [
 		currentSrc: "fixture:a",
 		playerState: undefined,
 		ready: 4,
+		readinessReads: 0,
 		seekableStart: 0,
 		seekableEnd: 300,
 		seekableReads: 0,
@@ -49,7 +50,10 @@ export async function regressionHarness(modules, order = [
 		},
 		readyState: {
 			configurable: true,
-			get: () => model.ready
+			get: () => {
+				model.readinessReads++;
+				return model.ready;
+			}
 		},
 		seekable: {
 			configurable: true,
@@ -234,14 +238,19 @@ export async function regressionHarness(modules, order = [
 			if (!monitor?.onaudioprocess) throw new Error("No monitor");
 			const stride = Math.max(1, Math.round(audioSampleRate / 6e3));
 			const toFrame = (seconds) => Math.round(seconds * audioSampleRate / stride) * stride;
-			const at = toFrame(model.clock - .2);
-			const probe = samples.slice(at, at + 2048);
-			const nativeAt = at + toFrame(nativeOffset ?? 0);
-			const native = nativeOffset === null ? new Float32Array(probe.length) : samples.slice(nativeAt, nativeAt + 2048);
-			for (let i = 0; i < count; i++) monitor.onaudioprocess({
-				playbackTime,
-				inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native }
-			});
+			const initialClock = model.clock;
+			for (let i = 0; i < count; i++) {
+				const elapsed = i * 2048 / audioSampleRate;
+				model.clock = initialClock + elapsed;
+				const at = toFrame(model.clock - .2);
+				const probe = samples.slice(at, at + 2048);
+				const nativeAt = at + toFrame(nativeOffset ?? 0);
+				const native = nativeOffset === null ? new Float32Array(probe.length) : samples.slice(nativeAt, nativeAt + 2048);
+				monitor.onaudioprocess({
+					playbackTime: playbackTime + elapsed,
+					inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native }
+				});
+			}
 		},
 		snapshot() {
 			return {
