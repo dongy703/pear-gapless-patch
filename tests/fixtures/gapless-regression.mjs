@@ -74,6 +74,7 @@ export async function regressionHarness(modules, order = [
 			configurable: true,
 			get: () => model.mediaTime,
 			set: (value) => {
+				if (model.playerTime !== undefined) model.playerTime += value - model.mediaTime;
 				model.mediaTime = value;
 				model.seeks.push(value);
 				model.seeking = true;
@@ -208,6 +209,21 @@ export async function regressionHarness(modules, order = [
 	const deadline = Date.now() + 5e3;
 	while (controller.status().event !== "ready" && Date.now() < deadline) await wait(20);
 	if (controller.status().event !== "ready") throw new Error("Regression preload not ready");
+	const interval = 2048 / audioSampleRate;
+	const stride = Math.max(1, Math.round(audioSampleRate / 6e3));
+	const toFrame = (seconds) => Math.round(seconds * audioSampleRate / stride) * stride;
+	const block = (seconds) => {
+		const at = toFrame(seconds);
+		return samples.slice(at, at + 2048);
+	};
+	function emitBlock(prefix, native, playbackTime) {
+		const monitor = nodes.find((node) => node.kind === "processor");
+		if (!monitor?.onaudioprocess) throw new Error("No monitor");
+		monitor.onaudioprocess({
+			playbackTime,
+			inputBuffer: { getChannelData: (channel) => channel === 0 ? prefix : native }
+		});
+	}
 	const h = {
 		controller,
 		model,
@@ -233,23 +249,48 @@ export async function regressionHarness(modules, order = [
 			model.seeking = false;
 			video.dispatchEvent(new Event("seeked"));
 		},
-		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock) {
-			const monitor = nodes.find((n) => n.kind === "processor");
-			if (!monitor?.onaudioprocess) throw new Error("No monitor");
-			const stride = Math.max(1, Math.round(audioSampleRate / 6e3));
-			const toFrame = (seconds) => Math.round(seconds * audioSampleRate / stride) * stride;
+		feedIdentity(which = "matches", count = Math.ceil(.52 / interval) + 1, sharedBlocks = 3) {
+			const silence = new Float32Array(2048);
+			emitBlock(silence, silence, model.clock);
+			model.clock += .55;
+			for (let i = 0; i < count && !model.seeking && controller.status().active; i++) {
+				if (i) {
+					model.clock += interval;
+					model.mediaTime += interval;
+					if (model.playerTime !== undefined) model.playerTime += interval;
+				}
+				const songTime = model.playerTime ?? model.mediaTime - 100;
+				const delay = nodes.find((node) => node.kind === "delay").delayTime.value;
+				const native = which === "other" || which === "shared-opening" && i >= sharedBlocks ? block(Math.max(0, songTime - delay) + 4) : which === "ambiguous" && i % 3 === 2 ? silence : block(Math.max(0, songTime - delay));
+				emitBlock(silence, native, model.clock);
+			}
+		},
+		finishRecovery(wrongAudio = false) {
+			model.seeking = false;
+			video.dispatchEvent(new Event("seeked"));
+			const advance = (seconds) => {
+				model.clock += seconds;
+				model.mediaTime += seconds;
+				if (model.playerTime !== undefined) model.playerTime += seconds;
+			};
+			advance(.33);
+			for (let i = 0; i < Math.ceil(.65 / interval) && controller.status().active; i++) {
+				const expected = model.playerTime ?? model.mediaTime - 100;
+				const wrong = wrongAudio === true || wrongAudio === "late mismatch" && i >= 7;
+				const native = block(wrong ? expected - 4 : Math.max(0, expected - .04));
+				emitBlock(new Float32Array(native.length), native, model.clock);
+				if (controller.status().active) advance(interval);
+			}
+		},
+		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock, reuseBlock = false) {
 			const initialClock = model.clock;
 			for (let i = 0; i < count; i++) {
-				const elapsed = i * 2048 / audioSampleRate;
+				const elapsed = i * (reuseBlock ? interval * .6 : interval);
 				model.clock = initialClock + elapsed;
-				const at = toFrame(model.clock - .2);
-				const probe = samples.slice(at, at + 2048);
-				const nativeAt = at + toFrame(nativeOffset ?? 0);
-				const native = nativeOffset === null ? new Float32Array(probe.length) : samples.slice(nativeAt, nativeAt + 2048);
-				monitor.onaudioprocess({
-					playbackTime: playbackTime + elapsed,
-					inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native }
-				});
+				const at = (reuseBlock ? initialClock : model.clock) - .2;
+				const probe = block(at);
+				const native = nativeOffset === null ? new Float32Array(probe.length) : block(at + nativeOffset);
+				emitBlock(probe, native, playbackTime + elapsed);
 			}
 		},
 		snapshot() {

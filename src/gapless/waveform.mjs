@@ -10,7 +10,7 @@ export function downsample(data, stride) {
 }
 // Correlate actual audio rather than assuming two media clocks agree after a
 // seek. A low-energy or ambiguous window cannot authorize a handoff.
-export function matchWaveform(reference, probe, near, sampleRate) {
+export function inspectWaveform(reference, probe, near, sampleRate) {
 	if (!probe.length) return;
 	let mean = 0, power = 0;
 	for (const value of probe) mean += value;
@@ -47,15 +47,18 @@ export function matchWaveform(reference, probe, near, sampleRate) {
 			at = index;
 		}
 	}
-	if (best < .82) return;
+	if (best < .82) return { mismatch: true };
 	const neighborhood = Math.max(2, Math.ceil(sampleRate * .0015));
 	for (let i = 0; i < scores.length; i++) {
 		if (Math.abs(begin + i - at) <= neighborhood) continue;
 		const quality = scores[i];
 		if (quality >= best - .02 && quality >= .82 && quality >= (scores[i - 1] ?? -Infinity) && quality >= (scores[i + 1] ?? -Infinity)) return;
 	}
-	return {
+	return { match: {
 		at,
 		quality: Math.min(1, best)
-	};
+	} };
+}
+export function matchWaveform(reference, probe, near, sampleRate) {
+	return inspectWaveform(reference, probe, near, sampleRate)?.match;
 }

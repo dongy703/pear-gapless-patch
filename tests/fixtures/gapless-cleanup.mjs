@@ -18,17 +18,20 @@ export async function checkAnalysisCleanup(modules, outcome, preparationDelay = 
 		paused: false,
 		seeking: false,
 		time: 0,
+		timeAt: 0,
 		seeks: 0
 	};
+	const mediaTime = () => model.id === "B" && !model.seeking && !model.paused ? model.time + Math.max(0, context.currentTime - model.timeAt) : model.time;
 	Object.defineProperties(video, {
 		currentSrc: { get: () => `fixture:${model.id}` },
 		paused: { get: () => model.paused },
 		readyState: { get: () => 4 },
 		seeking: { get: () => model.seeking },
 		currentTime: {
-			get: () => model.time,
+			get: mediaTime,
 			set: (value) => {
 				model.time = value;
+				model.timeAt = context.currentTime;
 				model.seeking = true;
 				model.seeks++;
 			}
@@ -37,7 +40,7 @@ export async function checkAnalysisCleanup(modules, outcome, preparationDelay = 
 	Object.assign(player, {
 		getVideoData: () => ({ video_id: model.id }),
 		getDuration: () => 200,
-		getCurrentTime: () => model.id === "A" ? 174 : model.time,
+		getCurrentTime: () => model.id === "A" ? 174 : mediaTime(),
 		preloadVideoByPlayerVars: () => fetch("https://r1.test.googlevideo.com/videoplayback?range=0-4095&itag=251&clen=8192")
 	});
 	Object.assign(queue, { queue: { getItems: () => ["A", "B"].map((videoId) => ({ playlistPanelVideoRenderer: {
@@ -109,6 +112,8 @@ export async function checkAnalysisCleanup(modules, outcome, preparationDelay = 
 		nativeStarted = true;
 		video.dispatchEvent(new Event("ended"));
 		model.id = "B";
+		model.time = .2;
+		model.timeAt = context.currentTime;
 		await until(() => model.seeks > 0, "No alignment seek");
 		model.seeking = false;
 		video.dispatchEvent(new Event("seeked"));
