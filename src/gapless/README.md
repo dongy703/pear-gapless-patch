@@ -1,7 +1,6 @@
 # Reviewed gapless engine
 
-These JavaScript modules come from [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878), commit `d13e8f75dc7111cb4a48a601778d5cb3f37ed7c5`.
-TypeScript types were removed with the source project's Vite transformer, and relative module imports use `.mjs`. Runtime behavior and the 52 upstream tests are preserved. `upstream.json` records the source and resulting file hashes.
+These JavaScript modules mirror the local source for [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878) at `cf558c560c80297325d7a8bd5774bef90e5416fd`. `upstream.json` records the canonical source commit and the hashes of all 13 ported engine, fixture and test files. The source project's Vite transformer removes the TypeScript types, and the relative module imports use `.mjs`.
 
 - `audio-graph.mjs`: per-source native delay/gate/bus routing.
 - `ump.mjs`: incremental, bounded UMP parser with track/header isolation.
@@ -17,6 +16,8 @@ From the repository root, `npm run build` concatenates the modules and adapters 
 
 The private payload enables its engine directly rather than adding the upstream plugin's default-off menu registration/translations. It honors the existing Crossfade-enabled flag. The existing approved app component hashes and launch/recovery scripts are preserved.
 
-During native startup/buffering, the media element can be paused while the player still intends to play. The engine keeps the prefix audible for known playing/buffering states. An explicit player PAUSED state still cancels, even without a second media pause event; missing/unknown state remains conservative. The real-browser tests delay native play by 1.2 seconds and measure prefix and native output.
+During native startup and buffering, the media element can be paused while the player still intends to play. The engine keeps the prefix audible for known playing and buffering states. It follows an explicit player PAUSED state even when the element emits no second pause event. The browser fixture exercises a delayed native handoff and an explicit pause during loading as two separate cases.
+
+The resume path temporarily holds the native playback rate at zero while a saved-position seek settles. It opens the gate before restoring the user's rate. A newer user seek takes priority, and a same-track resource reload retains a confirmed user selection. In the 225 ms delayed-notification PCM cases, held output was silent and the first sample matched the selected 115 s or 118.25 s position. The local baseline passed 163 upstream and 165 packaged cases. Each run used one retry for an existing timing-sensitive test. Those two tests passed their separate reruns.
 
 The analyzer uses deprecated-but-supported ScriptProcessorNode. Undocumented player/UMP APIs, source replacement, unsupported formats and failed alignment can cause fallback. A fallback may include a loading pause. Offline regression success is not proof of universal gapless playback or new live-account/long-run listening validation.
