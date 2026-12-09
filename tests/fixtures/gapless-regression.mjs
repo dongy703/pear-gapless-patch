@@ -201,12 +201,14 @@ export async function regressionHarness(modules, order = [
 			model.seeking = false;
 			video.dispatchEvent(new Event("seeked"));
 		},
-		feedMatches() {
+		feedMatches(nativeOffset = 0, count = 24) {
 			const monitor = nodes.find((n) => n.kind === "processor");
 			if (!monitor?.onaudioprocess) throw new Error("No monitor");
 			const at = Math.round((model.clock - .2) * 6e3);
 			const probe = samples.slice(at, at + 256);
-			for (let i = 0; i < 24; i++) monitor.onaudioprocess({ inputBuffer: { getChannelData: () => probe } });
+			const nativeAt = at + Math.round((nativeOffset ?? 0) * 6e3);
+			const native = nativeOffset === null ? new Float32Array(probe.length) : samples.slice(nativeAt, nativeAt + 256);
+			for (let i = 0; i < count; i++) monitor.onaudioprocess({ inputBuffer: { getChannelData: (channel) => channel === 0 ? probe : native } });
 		},
 		snapshot() {
 			return {

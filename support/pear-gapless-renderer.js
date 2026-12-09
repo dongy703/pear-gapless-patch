@@ -318,6 +318,36 @@ function atSeekTarget(position, target) {
 	// Allow ordinary media-time rounding, not a different requested position.
 	return Math.abs(position - target) <= seekTolerance;
 }
+function watchMediaTime(video, onWrite) {
+	const own = Object.getOwnPropertyDescriptor(video, "currentTime");
+	const descriptor = own ?? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+	const get = descriptor?.get;
+	const set = descriptor?.set;
+	if (!get || !set || own?.configurable === false) return;
+	const observedSet = function(value) {
+		set.call(this, value);
+		if (this === video) onWrite();
+	};
+	try {
+		Object.defineProperty(video, "currentTime", {
+			configurable: true,
+			enumerable: descriptor?.enumerable,
+			get,
+			set: observedSet
+		});
+	} catch {
+		return;
+	}
+	return {
+		write: (time) => set.call(video, time),
+		isWatching: () => Object.getOwnPropertyDescriptor(video, "currentTime")?.set === observedSet,
+		restore() {
+			if (!this.isWatching()) return;
+			if (own) Object.defineProperty(video, "currentTime", own);
+			else Reflect.deleteProperty(video, "currentTime");
+		}
+	};
+}
 function successor(queue, currentId) {
 	const rows = (queue?.getItems() ?? []).map((row) => row.playlistPanelVideoRenderer ?? row.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer);
 	const index = rows.findIndex((row) => row?.selected && row.videoId === currentId);
@@ -476,9 +506,11 @@ function createGaplessPlayback(isBlocked = () => false) {
 		const parts = new Map();
 		let seekAt;
 		let pendingSeek;
+		let mediaTimeWatch;
 		let seekDone = false, terminal = false;
 		let handoffCompleted = false, closing = false;
-		let stable = 0, sampleRate = 6e3, stride = 1;
+		const alignedWindows = [];
+		let sampleRate = 6e3, stride = 1;
 		let reference = new Float32Array();
 		let analysis;
 		let monitor, splitter;
@@ -761,7 +793,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (!(advance > 0 && advance <= sinceRequest + seekTolerance)) return false;
 			const playerPosition = p.getCurrentTime();
 			const sinceSeeking = (now - pendingSeek.lastSeekingAt) / 1e3;
-			return atSeekTarget(playerPosition, pendingSeek.playerTarget) || advance <= sinceSeeking + seekTolerance && atSeekTarget(playerPosition, pendingSeek.playerTarget + advance);
+			return atSeekTarget(playerPosition, pendingSeek.playerTarget) || (mediaTimeWatch?.isWatching() || advance <= sinceSeeking + seekTolerance) && atSeekTarget(playerPosition, pendingSeek.playerTarget + advance);
 		}
 		function seekNative(target) {
 			if (!output || terminal) return false;
@@ -776,10 +808,15 @@ function createGaplessPlayback(isBlocked = () => false) {
 				mediaTarget,
 				playerTarget,
 				requestedAt,
-				lastSeekingAt: requestedAt
+				lastSeekingAt: requestedAt,
+				sawSeeking: false
 			};
 			try {
-				video.currentTime = mediaTarget;
+				mediaTimeWatch ??= watchMediaTime(video, () => {
+					if (pendingSeek) stop("external seek");
+				});
+				if (mediaTimeWatch?.isWatching()) mediaTimeWatch.write(mediaTarget);
+				else video.currentTime = mediaTarget;
 				return true;
 			} catch {
 				stop("native seek unavailable");
@@ -795,13 +832,17 @@ function createGaplessPlayback(isBlocked = () => false) {
 			const near = ctx.currentTime - bridgeAt;
 			const a = match(sample(inputBuffer.getChannelData(0)), near);
 			const b = match(sample(inputBuffer.getChannelData(1)), near);
-			if (!a || !b) {
-				stable = 0;
-				return;
-			}
+			if (!a || !b) return;
 			const delta = (b.at - a.at) / sampleRate;
 			if (Math.abs(delta) < .0015) {
-				if (++stable < 24 || near < 5 || near + .22 >= clip.duration) return;
+				// Repeated notes can give a block several equally plausible positions.
+				// Count recent unique matches across short gaps, with a fresh match at
+				// the switch. A confirmed mismatch below clears the entire run.
+				const lastAligned = alignedWindows.at(-1);
+				if (lastAligned !== undefined && near - lastAligned > .35) alignedWindows.length = 0;
+				while (alignedWindows.length && near - alignedWindows[0] > 1.8) alignedWindows.shift();
+				alignedWindows.push(near);
+				if (alignedWindows.length < 24 || near < 5 || near + .22 >= clip.duration) return;
 				switchAt = ctx.currentTime + .075;
 				bridgeGate.gain.setValueAtTime(0, switchAt);
 				output.gate.gain.setValueAtTime(1, switchAt);
@@ -814,7 +855,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				add("handoff-scheduled", pendingHandoff);
 				return;
 			}
-			stable = 0;
+			alignedWindows.length = 0;
 			if (++corrections > 10) return;
 			const requestedDelay = output.delay.delayTime.value + delta;
 			if (requestedDelay >= 0 && requestedDelay < 1) {
@@ -952,9 +993,12 @@ function createGaplessPlayback(isBlocked = () => false) {
 		}
 		const onMedia = ({ type }) => {
 			const track = label(p.getVideoData?.()?.video_id);
-			if (type === "seeking" && !ownsSeek()) {
-				stop("external seek");
-				return;
+			if (type === "seeking") {
+				if (!pendingSeek || pendingSeek.sawSeeking || !ownsSeek()) {
+					stop("external seek");
+					return;
+				}
+				pendingSeek.sawSeeking = true;
 			}
 			if (type === "ratechange" && video.playbackRate !== 1) {
 				stop("playback rate changed");
@@ -993,6 +1037,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (terminal) return;
 			terminal = true;
 			pendingSeek = undefined;
+			mediaTimeWatch?.restore();
 			if (!handoffCompleted) {
 				state.fallbacks++;
 				add("fallback", { reason });
