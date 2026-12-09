@@ -308,7 +308,8 @@ for (const [outcome, preparationDelay] of [
 	["pause", 0],
 	["rate", 0],
 	["complete", 0],
-	["complete", 1200]
+	["complete", 1200],
+	["pause-after-handoff", 0]
 ]) {
 	test(`native analysis input is removed after ${outcome} (${preparationDelay}ms preparation delay), preserving native output`, async () => {
 		const result = await page.evaluate(async ({ modules, outcome, preparationDelay }) => {
@@ -322,7 +323,7 @@ for (const [outcome, preparationDelay] of [
 		expect(result.connectedBefore).toBe(true);
 		expect(result.inputRemained).toBe(false);
 		expect(result.contextState).toBe("running");
-		if (outcome === "complete") {
+		if (outcome === "complete" || outcome === "pause-after-handoff") {
 			expect(result.successes).toBe(1);
 			expect(result.fallbacks).toBe(0);
 			expect(result.delayBefore).toBeGreaterThan(.01);
@@ -332,6 +333,9 @@ for (const [outcome, preparationDelay] of [
 			expect(result.fallbacks).toBe(outcome === "pause" ? 0 : 1);
 			expect(result.delayAfter).toBe(0);
 		}
-		if (outcome !== "pause") expect(result.energy).toBeGreaterThan(1e-5);
+		if (outcome === "pause-after-handoff") {
+			expect(result.energyBeforePause).toBeGreaterThan(1e-5);
+			expect(result.energy).toBeLessThan(1e-6);
+		} else if (outcome !== "pause") expect(result.energy).toBeGreaterThan(1e-5);
 	});
 }

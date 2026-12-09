@@ -10,6 +10,29 @@ function atSeekTarget(position, target) {
 	// Allow ordinary media-time rounding, not a different requested position.
 	return Math.abs(position - target) <= seekTolerance;
 }
+function readNativeResource(video) {
+	return {
+		url: video.currentSrc,
+		provider: video.srcObject
+	};
+}
+function sameNativeResource(a, b) {
+	return a.url === b.url && a.provider === b.provider;
+}
+function playerPaused(p, video) {
+	const mediaPaused = video.paused && !video.ended;
+	// Buffering and source replacement can pause the media element while the
+	// player still intends to play. An explicit player PAUSED state wins.
+	let playerState;
+	try {
+		playerState = p.getPlayerState?.();
+	} catch {
+		return mediaPaused;
+	}
+	if (playerState === 2) return true;
+	if (!mediaPaused || playerState === 1 || playerState === 3) return false;
+	return !(video.readyState < 3 && (playerState === -1 || playerState === 0 || playerState === 5));
+}
 function watchMediaTime(video, onWrite) {
 	const own = Object.getOwnPropertyDescriptor(video, "currentTime");
 	const descriptor = own ?? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
@@ -68,18 +91,32 @@ export function createGaplessPlayback(isBlocked = () => false) {
 	function makeOutput(video, ctx) {
 		const graph = nativeGraphs.get(video);
 		if (!graph || graph.context !== ctx || ctx.state === "closed") throw Error("Native audio graph unavailable");
+		const { gate, delay } = graph;
 		const master = ctx.createGain();
 		master.connect(graph.bus);
 		let released = false;
 		let target;
+		let retained;
+		const controlEvents = [
+			"volumechange",
+			"seeking",
+			"emptied",
+			"pause",
+			"playing"
+		];
 		const result = {
 			ctx,
 			video,
 			master,
-			delay: graph.delay,
-			gate: graph.gate,
+			delay,
+			gate,
 			setTrack(id) {
 				target = id;
+				retained = undefined;
+			},
+			retain(p) {
+				retained = { resource: readNativeResource(video) };
+				updateRetained(p);
 			},
 			refresh() {
 				result.update();
@@ -93,18 +130,45 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				clearInterval(watch);
 				master.gain.value = 0;
 				master.disconnect();
-				graph.gate.gain.cancelScheduledValues(ctx.currentTime);
-				graph.gate.gain.setValueAtTime(1, ctx.currentTime);
-				graph.delay.delayTime.value = 0;
-				for (const type of ["volumechange", "seeking"]) video.removeEventListener(type, onControl);
+				gate.gain.cancelScheduledValues(ctx.currentTime);
+				gate.gain.setValueAtTime(1, ctx.currentTime);
+				delay.delayTime.value = 0;
+				for (const type of controlEvents) video.removeEventListener(type, onControl);
 				if (output === result) output = undefined;
 			}
 		};
+		function updateRetained(p) {
+			if (!retained) return;
+			const id = p.getVideoData?.()?.video_id;
+			if (video.seeking || video.readyState === 0 || !sameNativeResource(retained.resource, readNativeResource(video)) || id && target && id !== target) {
+				result.release();
+				return;
+			}
+			const now = ctx.currentTime;
+			if (playerPaused(p, video)) {
+				if (retained.pausedAt != null) return;
+				retained.pausedAt = now;
+				gate.gain.cancelScheduledValues(now);
+				gate.gain.setValueAtTime(0, now);
+			} else if (retained.pausedAt != null) {
+				// A shared AudioContext keeps rendering during pause. Skip any old
+				// samples still in the delay on a rapid resume, without seeking.
+				const at = Math.max(now, retained.pausedAt + delay.delayTime.value);
+				retained.pausedAt = undefined;
+				gate.gain.setValueAtTime(1, at);
+			}
+		}
 		function onControl(event) {
 			if (event.type === "volumechange") result.update();
-			else if (!state.active && event.type === "seeking") result.release();
+			else if (retained) {
+				if (event.type === "seeking" || event.type === "emptied") result.release();
+				else {
+					const p = document.querySelector("#movie_player");
+					if (p) updateRetained(p);
+				}
+			}
 		}
-		for (const type of ["volumechange", "seeking"]) video.addEventListener(type, onControl);
+		for (const type of controlEvents) video.addEventListener(type, onControl);
 		const watch = setInterval(() => {
 			const p = document.querySelector("#movie_player");
 			if (p?.querySelector("video") !== video || p?.classList.contains("ad-showing")) {
@@ -112,11 +176,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				result.release();
 				return;
 			}
-			const id = p.getVideoData?.()?.video_id;
-			if (!state.active && id && target && id !== target) {
-				result.release();
-				return;
-			}
+			updateRetained(p);
 			result.refresh();
 		}, 80);
 		result.refresh();
@@ -772,7 +832,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			reference = sample(clip.getChannelData(0));
 			const tail = usingOutput ? output.delay.delayTime.value : 0;
 			bridgeAt = ctx.currentTime + tail;
-			nativeResource = readNativeResource();
+			nativeResource = readNativeResource(video);
 			nativeEmpty = video.readyState === 0;
 			output.gate.gain.cancelScheduledValues(ctx.currentTime);
 			output.gate.gain.setValueAtTime(0, bridgeAt);
@@ -796,15 +856,6 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			state.successes++;
 			add("native-handoff", handoff?.diagnostic);
 			stop("waveform transition complete");
-		}
-		function readNativeResource() {
-			return {
-				url: video.currentSrc,
-				provider: video.srcObject
-			};
-		}
-		function sameNativeResource(a, b) {
-			return a.url === b.url && a.provider === b.provider;
 		}
 		function hasNextMedia() {
 			return nativeConfirmed && label(p.getVideoData()?.video_id) === "next";
@@ -869,7 +920,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 		function syncNativeResource() {
 			if (!nativeResource) return;
-			const current = readNativeResource();
+			const current = readNativeResource(video);
 			const empty = video.readyState === 0;
 			if (!sameNativeResource(nativeResource, current) || empty && !nativeEmpty) {
 				nativeResource = current;
@@ -898,10 +949,8 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 		function startRecovery(paused) {
 			if (!output) return;
-			recovery = {
-				heard: heardPrefixPosition(),
-				paused
-			};
+			recovery ??= { heard: heardPrefixPosition() };
+			recovery.paused = paused;
 			handoff = undefined;
 			output.gate.gain.cancelScheduledValues(ctx.currentTime);
 			output.gate.gain.setValueAtTime(0, ctx.currentTime);
@@ -909,6 +958,8 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			if (!nativeConfirmed || paused) invalidateAlignment();
 			watchNativeSeek();
 			if (paused) {
+				recovery.probe = undefined;
+				recovery.playableDeadline = undefined;
 				source?.stop();
 				disconnectAnalysis();
 				add("pause-recovery", { heardSeconds: recovery.heard });
@@ -976,7 +1027,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 		function restoreNativePosition(reason) {
 			const transaction = nativeSeek;
-			if (!transaction || nativeOutputStarted || reason === "native position fallback" || reason === "external seek" || !sameNativeResource(transaction.resource, readNativeResource()) || p.querySelector("video") !== video || label(p.getVideoData()?.video_id) !== "next") return;
+			if (!transaction || nativeOutputStarted || reason === "native position fallback" || reason === "external seek" || !sameNativeResource(transaction.resource, readNativeResource(video)) || p.querySelector("video") !== video || label(p.getVideoData()?.video_id) !== "next") return;
 			const position = readNativePosition();
 			if (!positionStillOwned(position)) return;
 			const target = heardNativeTarget(position) ?? transaction.origin;
@@ -1007,7 +1058,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			if (recovery?.paused) return;
 			observeNativeOutput();
 			const position = readNativePosition();
-			if (!recovery && !nativeOutputStarted && nativeSeek && nativeConfirmed && positionStillOwned(position) && heardNativeTarget(position) == null) {
+			if ((!recovery || recovery.resumedAt != null) && !nativeOutputStarted && nativeSeek && nativeConfirmed && positionStillOwned(position) && heardNativeTarget(position) == null) {
 				// Neither committing nor rolling back a tentative seek is justified
 				// until we can listen at the heard position. Stop the audible prefix
 				// now and verify the resume point when the user starts playback again.
@@ -1026,22 +1077,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			}
 		}
 		function shouldStopForPause() {
-			const mediaPaused = video.paused && !video.ended;
-			if (!bridging) return mediaPaused;
-			// Source replacement and alignment buffering can pause the media element
-			// while the player still intends to play. Its PAUSED state (2) remains
-			// authoritative, including while buffering or an owned seek is pending.
-			let playerState;
-			try {
-				playerState = p.getPlayerState?.();
-			} catch {
-				return mediaPaused;
-			}
-			if (playerState === 2) return true;
-			if (!mediaPaused) return false;
-			if (playerState === 1 || playerState === 3) return false;
-			if (video.readyState < 3 && (playerState === -1 || playerState === 0 || playerState === 5)) return false;
-			return true;
+			return bridging ? playerPaused(p, video) : video.paused && !video.ended;
 		}
 		const onMedia = ({ type }) => {
 			const track = label(p.getVideoData?.()?.video_id);
@@ -1112,7 +1148,10 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				source?.stop();
 			} catch {}
 			disconnectAnalysis();
-			if (output && !handoffCompleted && (!nativeOutputStarted || reason === "external seek" || reason === "native player changed" || reason === "queue changed")) output.release();
+			if (output) {
+				if (nativeOutputStarted && reason !== "external seek" && reason !== "native player changed" && reason !== "queue changed" && reason !== "disabled") output.retain(p);
+				else output.release();
+			}
 			continuationController?.abort();
 			clearInterval(timer);
 			for (const name of eventNames) video.removeEventListener(name, onMedia, name === "ended");

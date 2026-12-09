@@ -156,6 +156,7 @@ for (const action of [
 		expect(outcome.after.mediaTime).toBe(outcome.before.mediaTime);
 		expect(outcome.after.seeks).toHaveLength(outcome.writeCount);
 		expect(outcome.after.delay).toBe(action === "disable" ? 0 : .2);
+		expect(outcome.after.gate).toBe(action === "pause" ? 0 : 1);
 	});
 }
 for (const audio of ["matching", "wrong source"]) {
@@ -191,6 +192,62 @@ for (const audio of ["matching", "wrong source"]) {
 			expect(resumed.status.reason).toBe("native position unverified");
 			expect(resumed.mediaTime).toBeLessThan(101);
 		}
+	});
+}
+for (const completion of [
+	"pending",
+	"seeked",
+	"user seek"
+]) {
+	test(`pausing during resume verification keeps the original heard position (${completion})`, async () => {
+		await prepareAlignmentSeek();
+		const heard = await page.evaluate(() => {
+			const position = harness.model.mediaTime;
+			harness.model.clock = position - 100;
+			harness.finishSeek();
+			harness.pause();
+			harness.model.paused = false;
+			harness.model.playerState = 1;
+			return position;
+		});
+		await expect.poll(() => page.evaluate("harness.model.seeks.length")).toBe(2);
+		const paused = await page.evaluate((completion) => {
+			const probe = harness.model.mediaTime;
+			if (completion !== "pending") harness.finishSeek();
+			harness.model.playerState = 2;
+			harness.pause();
+			return {
+				probe,
+				...harness.snapshot()
+			};
+		}, completion);
+		expect(paused.gate).toBe(0);
+		expect(paused.status.event).toBe("pause-recovery");
+		expect(paused.mediaTime).toBe(paused.probe);
+		expect(paused.seeks).toHaveLength(2);
+		if (completion === "user seek") {
+			const userSeek = await page.evaluate(() => {
+				harness.video.currentTime = 160;
+				return harness.snapshot();
+			});
+			expect(userSeek.status.reason).toBe("external seek");
+			expect(userSeek.mediaTime).toBe(160);
+			expect(userSeek.seeks).toEqual([...paused.seeks, 160]);
+			expect(userSeek.gate).toBe(1);
+			return;
+		}
+		await page.evaluate(() => {
+			if (harness.model.seeking) harness.finishSeek();
+			harness.model.clock += 2;
+			harness.model.paused = false;
+			harness.model.playerState = 1;
+		});
+		await expect.poll(() => page.evaluate("harness.model.seeks.length")).toBe(3);
+		await page.evaluate(() => harness.finishRecovery());
+		const resumed = await page.evaluate(() => harness.snapshot());
+		expect(resumed.gate).toBe(1);
+		expect(resumed.status.reason).toBe("native position fallback");
+		expect(resumed.mediaTime).toBeCloseTo(heard, 1);
 	});
 }
 test("pausing an aligned prefix preserves the heard position before the native delay", async () => {
@@ -444,6 +501,68 @@ for (const notification of ["waiting", "poll"]) {
 		expect(userSeek.seeks).toEqual(before.seeks);
 	});
 }
+for (const notification of ["emptied", "poll"]) {
+	test(`a same-track reload after post-gate rebuffering drops the old delay without a seek event (${notification})`, async () => {
+		await prepareSwitch();
+		const buffered = await page.evaluate(() => {
+			harness.model.clock += .1;
+			harness.model.ready = 2;
+			harness.model.playerState = 3;
+			harness.video.dispatchEvent(new Event("waiting"));
+			return harness.snapshot();
+		});
+		expect(buffered.status.active).toBe(false);
+		expect(buffered.delay).toBe(.2);
+		await page.evaluate((notification) => {
+			if (notification === "emptied") {
+				harness.model.ready = 0;
+				harness.video.dispatchEvent(new Event("emptied"));
+			} else harness.model.currentSrc = "fixture:b-reloaded";
+			harness.model.ready = 4;
+			harness.model.playerState = 1;
+			harness.model.mediaTime = 0;
+		}, notification);
+		await expect.poll(() => page.evaluate("harness.snapshot().delay")).toBe(0);
+		const restarted = await page.evaluate(() => harness.snapshot());
+		expect(restarted.mediaTime).toBe(0);
+		expect(restarted.gate).toBe(1);
+		expect(restarted.prefixes[0].stopped).toBe(true);
+		expect(restarted.seeks).toEqual(buffered.seeks);
+	});
+}
+test("a user pause after post-gate rebuffering silences the delay and resumes without a seek", async () => {
+	await prepareSwitch();
+	const result = await page.evaluate(() => {
+		harness.model.clock += .1;
+		harness.model.ready = 2;
+		harness.model.playerState = 3;
+		harness.video.dispatchEvent(new Event("waiting"));
+		harness.pause();
+		const buffering = harness.snapshot();
+		harness.model.playerState = 2;
+		harness.pause();
+		const paused = harness.snapshot();
+		harness.model.clock += .05;
+		harness.model.paused = false;
+		harness.model.ready = 4;
+		harness.model.playerState = 1;
+		harness.video.dispatchEvent(new Event("playing"));
+		const draining = harness.snapshot();
+		harness.model.clock += .2;
+		return {
+			buffering,
+			paused,
+			draining,
+			resumed: harness.snapshot()
+		};
+	});
+	expect(result.buffering.gate).toBe(1);
+	expect(result.paused.gate).toBe(0);
+	expect(result.draining.gate).toBe(0);
+	expect(result.resumed.gate).toBe(1);
+	expect(result.resumed.delay).toBe(.2);
+	expect(result.resumed.seeks).toEqual(result.buffering.seeks);
+});
 for (const completion of ["seeked", "timeout"]) test(`failed alignment reconciles the cumulative media position before native fallback (${completion})`, async () => {
 	await setup();
 	await page.evaluate("harness.end();harness.next();harness.model.clock=10.65;harness.feedIdentity();harness.model.ready=1;harness.model.mediaTime=112.38;harness.model.clock=12;harness.nodes.find(n=>n.kind==='buffer').finish()");
