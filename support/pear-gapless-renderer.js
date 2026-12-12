@@ -620,9 +620,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				pauseTimeWatch?.restore();
 				master.gain.value = 0;
 				master.disconnect();
-				gate.gain.cancelScheduledValues(ctx.currentTime);
-				gate.gain.setValueAtTime(1, ctx.currentTime);
-				delay.delayTime.value = 0;
+				resetNativeGraph(graph);
 				for (const type of controlEvents) video.removeEventListener(type, onControl);
 				video.removeEventListener("ended", forgetEnd);
 				if (output === result) output = undefined;

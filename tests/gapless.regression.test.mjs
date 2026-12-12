@@ -107,6 +107,7 @@ async function prepareSwitch(contentLength) {
 }
 for (const action of ["rate", "pause"]) test(`interrupting the 75ms handoff window (${action}) cancels gates and never reports success`, async () => {
 	await prepareSwitch();
+	expect(await page.evaluate("harness.snapshot().pendingNativeOpen")).toBe(true);
 	await page.evaluate((action) => {
 		if (action === "pause") harness.pause();
 		else {
@@ -118,6 +119,7 @@ for (const action of ["rate", "pause"]) test(`interrupting the 75ms handoff wind
 	expect(result.status.successes).toBe(0);
 	expect(result.status.active).toBe(false);
 	expect(result.gate).toBe(1);
+	expect(result.pendingNativeOpen).toBe(false);
 	expect(result.delay).toBe(0);
 	expect(result.prefixes[0].stopped).toBe(true);
 });

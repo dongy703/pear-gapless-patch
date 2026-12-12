@@ -1,4 +1,4 @@
-import { prepareNativeGraph, watchTrackEnd } from "./audio-graph.mjs";
+import { prepareNativeGraph, resetNativeGraph, watchTrackEnd } from "./audio-graph.mjs";
 import { consumeMediaBody } from "./stream.mjs";
 import { MAX_PREFIX_BYTES, UmpParser } from "./ump.mjs";
 import { downsample, inspectWaveform, matchWaveform } from "./waveform.mjs";
@@ -252,9 +252,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				pauseTimeWatch?.restore();
 				master.gain.value = 0;
 				master.disconnect();
-				gate.gain.cancelScheduledValues(ctx.currentTime);
-				gate.gain.setValueAtTime(1, ctx.currentTime);
-				delay.delayTime.value = 0;
+				resetNativeGraph(graph);
 				for (const type of controlEvents) video.removeEventListener(type, onControl);
 				video.removeEventListener("ended", forgetEnd);
 				if (output === result) output = undefined;
