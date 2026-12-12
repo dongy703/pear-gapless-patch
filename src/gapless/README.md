@@ -1,6 +1,6 @@
 # Reviewed gapless engine
 
-These JavaScript modules and fixtures mirror [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878) at `f2355bc4fab0d0070a70b896d5446ed29e3acd88`. `upstream.json` records the canonical source commit and the hashes of all 13 ported engine, fixture and test files. The source project's Vite transformer removes the TypeScript types, and the relative module imports use `.mjs`.
+These JavaScript modules and fixtures follow the local source branch for [Pear Desktop PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878). [The manifest](upstream.json) records the exact source commit and the hashes of all 13 ported engine, fixture and test files. The source project's Vite transformer removes the TypeScript types, and the relative module imports use `.mjs`.
 
 - `audio-graph.mjs`: per-source native delay/gate/bus routing.
 - `ump.mjs`: incremental, bounded UMP parser with track/header isolation.

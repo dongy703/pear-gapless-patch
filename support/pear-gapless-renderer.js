@@ -320,6 +320,14 @@ const seekTolerance = .02;
 const analysisFrames = 2048;
 const transitionTimeoutMs = 15e4;
 const recoveryTimeoutMs = 1e3;
+const preloadWindow = 42;
+function canPrepare(duration, position, windowSeconds) {
+	// A short track may spend its first five seconds or more in the previous
+	// handoff. Give it a late chance to preload, without changing long tracks.
+	const minimum = duration <= preloadWindow ? 2 : 10;
+	const remaining = duration - position;
+	return remaining > minimum && remaining <= windowSeconds;
+}
 function atSeekTarget(position, target) {
 	// Allow ordinary media-time rounding, not a different requested position.
 	return Math.abs(position - target) <= seekTolerance;
@@ -1013,8 +1021,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 		lastPosition = position;
 		if (!p || !info?.video_id || !video || video.paused || video.muted || video.playbackRate !== 1 || typeof p.preloadVideoByPlayerVars !== "function" || p?.classList.contains("ad-showing")) return;
 		if (!nativeGraphs.has(video)) return;
-		const remaining = p.getDuration?.() - position;
-		if (!(remaining > 10 && remaining <= 44)) return;
+		if (!canPrepare(p.getDuration?.(), position, preloadWindow + 2)) return;
 		const queue = document.querySelector("#queue")?.queue;
 		const next = successor(queue, info.video_id);
 		if (!next?.videoId || next.videoId === info.video_id || next.videoId === attemptedNext) return;
@@ -2016,7 +2023,6 @@ function createGaplessPlayback(isBlocked = () => false) {
 		video.addEventListener("volumechange", onVolume);
 		const timer = setInterval(() => {
 			const track = label(p.getVideoData?.()?.video_id);
-			const remaining = p.getDuration() - p.getCurrentTime();
 			adSeen ||= p?.classList.contains("ad-showing");
 			if (track === "next" && boundary == null) boundary = time();
 			if (adSeen || p.querySelector("video") !== video) {
@@ -2062,7 +2068,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				completeHandoff();
 				return;
 			}
-			if (preload == null && track === "current" && remaining > 10 && remaining <= 42) {
+			if (preload == null && track === "current" && canPrepare(p.getDuration(), p.getCurrentTime(), preloadWindow)) {
 				const endpoint = next.navigationEndpoint?.watchEndpoint;
 				const vars = {
 					video_id: next.videoId,
