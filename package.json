@@ -1,5 +1,6 @@
 {
   "name": "pear-gapless-local-patch",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "build": "node tools/build-renderer.mjs",

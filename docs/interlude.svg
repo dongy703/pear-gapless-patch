@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="288" viewBox="0 0 960 288" role="img" aria-labelledby="title desc">
+  <title id="title">Playback of one interlude in Pear Desktop</title>
+  <desc id="desc">The next song was ready at 8.43 seconds, 3.87 seconds before the interlude ended.</desc>
+  <rect width="960" height="288" rx="18" fill="#111b23"/>
+  <g font-family="Arial, 'Malgun Gothic', sans-serif">
+    <text x="48" y="46" fill="#f1f6f9" font-size="25" font-weight="bold">Inside a 13-second interlude</text>
+    <text x="912" y="45" text-anchor="end" font-size="16" fill="#a5b9c9">Pear Desktop 3.12.1  /  Windows</text>
+    <g stroke="#5b6c78" stroke-dasharray="3 5">
+      <path d="M457 95V215 M640 95V215 M912 95V215"/>
+    </g>
+    <g fill="#cbd8e2" font-size="18" font-weight="bold">
+      <text x="48" y="88">0 s</text>
+      <text x="457" y="88" text-anchor="middle">5.82 s</text>
+      <text x="640" y="88" text-anchor="middle">8.43 s</text>
+      <text x="912" y="88" text-anchor="end">12.301 s</text>
+    </g>
+    <rect x="48" y="105" width="864" height="42" rx="6" fill="#94d9ff"/>
+    <text x="65" y="132" fill="#102b3b" font-size="19" font-weight="bold">Interlude playing</text>
+    <rect x="457" y="161" width="183" height="42" rx="6" fill="#ffd592"/>
+    <text x="548.5" y="188" fill="#38250d" text-anchor="middle" font-size="18" font-weight="bold">Prepare next</text>
+    <rect x="640" y="161" width="272" height="42" rx="6" fill="#8ce9c3"/>
+    <text x="776" y="188" text-anchor="middle" fill="#0f342a" font-size="18" font-weight="bold">Ready · 3.87 s to spare</text>
+    <path d="M48 224H912" stroke="#384954"/>
+    <circle cx="54" cy="254" r="5" fill="#8ce9c3"/>
+    <text x="71" y="260" fill="#cbd8e2" font-size="17">One live queue run  ·  Player clock  ·  Both transitions completed without fallback</text>
+  </g>
+</svg>

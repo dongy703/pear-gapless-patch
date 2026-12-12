@@ -1,111 +1,56 @@
-# Pear Desktop 재생 패치
+# Pear Gapless
 
-Windows용 Pear Desktop에서 자연스럽게 다음 곡으로 넘어갈 때, 대기열의 다음 곡 첫부분을 미리 받아 재생하고 Pear의 기본 플레이어로 넘긴다. 일반 재생목록과 자동 추천 라디오에서 시험했다. 곡을 겹쳐 재생하지 않으며, 미리 받아올 수 있는 스트림과 전환에만 적용된다.
+**[한국어](README.ko.md)** · [Windows setup & rollback](docs/windows.md) · [Measurements](docs/measurements.md) · [Upstream PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878)
 
-임시 재생에서 본 재생으로 넘길 때는 두 소리의 실제 파형을 비교해 위치를 맞춘다. **Pear가 원래 사용하는 AudioContext**에서 연속 24개 분석 구간이 맞고 다음 곡 시작 후 최소 5초가 지났을 때, 임시 재생과 본 재생의 음량 게이트를 같은 시각에 바꾼다. 앞 곡의 지연된 끝부분이 재생된 뒤 다음 곡의 위치를 조정하고, 전환 후 임시 분석·재생 노드를 정리한다. 수동 탐색 시 마지막 사용자 위치를 우선하며, 일시정지와 복구에서는 출력 게이트로 실제 재생 위치를 맞춘다. 대기열 변경이나 지원하지 않는 전환에서는 기본 재생으로 돌아간다.
+I built this patch for [Pear Desktop](https://github.com/pear-devs/pear-desktop) because a loading pause in the middle of a continuous album breaks the transition between songs. It plays the opening of the next track while the player loads, then matches the two waveforms to switch back at the same point in the music.
 
-왼쪽 사이드바에서 저장한 재생목록 옆 **▶**를 누르면 첫 곡부터 저장된 순서대로 재생한다. 재생목록 안에서 직접 **셔플**을 켜는 동작은 그대로 쓸 수 있다. 두 패치는 `support/pear-gapless-renderer.js` 한 파일에 들어 있다.
+The two songs never crossfade. Silence in the recording stays in the recording.
 
-이 저장소에는 로컬 패치 소스와 업데이트 복구·실행 스크립트만 있다. Pear 앱, 오디오 파일, 계정·재생 기록, 로컬 바로가기와 설치 백업은 각 PC에 보관한다. [Pear Desktop 원본 프로젝트](https://github.com/pear-devs/pear-desktop)
+**Windows · Experimental · MIT** — This is an independent patch. I submitted the gapless engine to Pear Desktop in [PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878). The Windows installer tools and sidebar behavior live in this repository.
 
-## 짧은 곡의 연속 재생
+## The 13-second problem
 
-이전 곡에서 넘어오는 전환이 끝난 뒤 다음 곡을 준비한다. 전체 길이가 42초 이하인 곡은 남은 시간이 2초를 넘으면 준비를 시작할 수 있다. 더 긴 곡은 기존처럼 10초 초과, 42초 이하가 남았을 때 미리 불러온다. 곡이 끝날 때까지 준비가 되지 않으면 기본 플레이어가 이어서 재생한다. 현재 이식한 로컬 소스 커밋은 [이식 기록](src/gapless/upstream.json)에서 확인할 수 있다.
+A short interlude exposed a bug. The first transition needed at least five seconds to settle. By then, the interlude had less than ten seconds left, so the old preload rule skipped the following track.
 
-짧은 곡 전체가 미리 받아진 경우에는 마지막 1,024개 샘플을 실제 재생 신호와 비교한다. 곡 끝을 확인하고 출력 지연이 충분하면 종료 알림이 늦어서 생긴 공백을 최대 50ms까지 줄인다. 원음에 들어 있는 무음은 그대로 둔다. 파형이 불확실하거나 재생이 중단된 경우 기존 전환 시점을 사용한다.
+I changed the rule for tracks up to 42 seconds long. They can start preparing their successor with more than two seconds left. In one live run, the interlude displayed as 13 seconds lasted 12.301 seconds on the player clock. The next song was ready with **3.87 seconds to spare**.
 
-## 2026-12-10 로컬 소스 검증
+![Playback timeline. Preparation began at 5.82 seconds, finished at 8.43 seconds and the interlude ended at 12.301 seconds.](docs/interlude.svg)
 
-당시 설치용 묶음과 회귀 픽스처의 출처는 [원본 Pear PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878)의 `f2355bc4fab0d0070a70b896d5446ed29e3acd88`이다.
+## How the handoff works
 
-- 같은 곡을 재로드할 때 일시정지 중 가장 최근에 선택한 위치를 유지한다. 탐색 중 다시 일시정지하거나 곡 ID가 잠시 비는 경우도 포함한다. 게이트가 열린 뒤 재버퍼링이 발생하면 기본 재생을 유지한다.
-- 저장한 위치를 복원하는 동안 네이티브 배속을 잠시 0으로 유지한다. 탐색을 확인한 뒤 게이트를 열고 사용자 배속을 복원한다. 일시정지 중 배속만 바꾼 경우에는 마지막으로 들은 위치를 검증해 재개한다.
-- 격리 Electron에서 탐색 완료 알림을 225ms 지연했을 때 대기 중 PCM은 무음이었고, 첫 재개 PCM은 선택한 **115.000초** 또는 **118.250초**였다. 168초를 거쳐 114.650초로 돌아가는 케이스는 6워커로 **24/24회** 통과했다.
-- 로딩 회귀는 소스 교체 시점의 오디오 클록을 기준으로 브리지 PCM을 연속 검사한다. 페이지 스레드가 지연된 경우도 로딩 중간의 무음 구간을 검출한다.
-- **설치용 패치 전체 178개**, **양쪽 Electron 회귀 각각 53개**가 재시도 없이 통과했다. Node 24.23.0, Electron 45.3.2, Playwright 1.65.1에서 실행했다. 원본 3.12.1 ASAR의 복사본으로 적용과 바이트 일치 롤백을 확인했다.
+1. **Prepare.** The patch reads a bounded WebM/Opus opening from the active player's preload. It keeps the audio in memory.
+2. **Bridge.** At a natural track end, the prepared audio plays through Pear's own Web Audio context while the player loads the same track.
+3. **Align.** The engine requires 24 unambiguous waveform matches, at least five seconds of playback and an offset below 1.5 ms. It schedules both volume changes on the same audio clock.
+4. **Check the last frame.** When the entire short track fits in the preload, the engine can verify its final 1,024 samples per channel against the native signal. This can compensate for up to 50 ms of late end notification without cutting the tail.
 
-## 2026-12-09 초반 재생 중단 수정 기록
+[Controller](src/gapless/controller.mjs) · [Waveform matching](src/gapless/waveform.mjs) · [Audio graph](src/gapless/audio-graph.mjs) · [Engine notes](src/gapless/README.md)
 
-실제 전환에서 임시 오디오가 시작된 뒤 약 273~292ms 만에 `paused`로 취소되는 기록을 확인했다. 기본 플레이어의 별도 추적에서는 곡 소스를 바꾸는 동안 미디어 요소가 일시정지돼 있어도 플레이어는 버퍼링 상태를 유지했다. 이 상태를 사용자 정지로 처리해 임시 오디오를 끊던 조건을 수정했다.
+## What I measured
 
-당시 엔진은 PR 커밋 `d13e8f75dc7111cb4a48a601778d5cb3f37ed7c5`에서 이식했다. 브리지 중에는 플레이어가 재생·버퍼링을 의도하는 알려진 상태에서 임시 오디오를 유지한다. 사용자의 실제 일시정지 상태(2)는 미디어 요소가 이미 멈춰 있어서 추가 `pause` 이벤트가 없어도 감지한다. 알 수 없는 상태나 상태 API가 없는 경우에는 기존처럼 취소한다. 수동 탐색·속도 변경·예약된 전환 취소 조건은 유지한다.
+In an isolated Electron test with synthetic Opus audio, the verified transition added **0 samples of silence** in three runs with native startup delays of 0, 350 and 1,200 ms. The next recording's own 2.5 ms of silence remained intact. In a separate live check, both transitions around the interlude completed. The live check used player diagnostics, so it cannot establish a 0 ms gap at the speakers.
 
-실제 미디어 소스 변경 후 기본 재생 시작을 1.2초 늦춰도 임시 출력에 신호가 있고, 파형 일치 후 기본 재생으로 넘기는 검사와 대기 중 실제 정지를 따르는 검사를 추가했다. 아래 이전 버전의 기록은 당시 결과이며, 최신판 검증 결과는 후속 수정 기록으로 구분한다.
+[See the measurements, the fallback case and the test method.](docs/measurements.md)
 
-당시에는 PR 소스 **52개 검사**, private 설치용 묶음의 추가 2개를 포함한 **54개 전체 검사**가 통과했다. 당시 JavaScript 이식판의 단위·제어 회귀 검사 37개는 기존 의존성으로 Node 22.12.0·23.1.0에서도 통과했다. 원본 3.12.1 설치 파일의 복사본에서 재적용·반복 실행·원본 바이트와 같은 롤백을 다시 확인했다.
+## Try it
 
-3.12.1에 적용한 뒤 실제 대기열의 연속 전환 2회가 완료됐고, 자동 취소는 0회였다. 두 전환 모두 미디어 요소가 일시정지·버퍼링 중일 때 브리지가 유지됐으며, 내부 파형 비교의 전환 차이는 0ms로 기록됐다. 이번 확인은 전체 Windows 출력의 무음·반복을 샘플 단위로 녹음해 측정한 결과나 장시간 무재발 검증은 아니다.
-
-## 2026-12-08 최초 PR 리뷰 수정 반영
-
-[원본 PR #4878](https://github.com/pear-devs/pear-desktop/pull/4878)의 당시 최종 검토 커밋 `00b1bbe98461b041b1337ea01785c5e4d3962fb0`에 있는 갭리스 엔진과 회귀 검사를 먼저 저장소에 이식했고, 이후 설치했다. 아래 실제 청취 기록은 이전 설치 패치의 기록이며, PR 이식판의 실계정 검증을 뜻하지 않는다.
-
-- 현재 선택된 곡을 기준으로 다음 대기열 항목을 다시 확인하고, 버퍼링 중 일시정지·재생 속도 변경·외부 탐색 시 브리지를 취소한다.
-- 예약된 전환과 완료된 전환을 구분한다. 취소 시 예약을 없애고 기본 출력을 복구하며, 성공 시에만 정렬된 지연을 보존한다.
-- 파형 정렬 실패 시 들려준 위치로 기본 플레이어를 맞춘 후 복귀한다. 사용자 탐색이 내부 보정을 덮어썼다면 그 위치를 되돌리지 않는다. 정상적인 내부 탐색 뒤 분석 대기도 유지한다.
-- 추가 응답은 복제 없이 직접 읽고 완료·바이트 한도에서 취소한다. UMP 프레임을 점진적으로 처리하며, 넘친 범위와 모호한 반복 파형을 거부한다.
-- 성공·취소 모두 네이티브 분석 입력 연결을 해제한다. 준비가 1.2초 늦어지는 실제 AudioNode 검사도 포함한다.
-
-`src/gapless/*.mjs`는 PR의 TypeScript 엔진에서 타입만 제거하고 모듈 경로를 바꾼 JavaScript다. 원본 커밋·원본 파일 해시·이식 파일 해시는 `src/gapless/upstream.json`에 기록했다. `tools/build-renderer.mjs`가 엔진, 로컬 연결 어댑터, 기존 사이드바 패치를 하나의 설치 파일로 묶고 복구 recipe의 해시를 갱신한다. 사이드바 코드는 이전 버전의 바이트를 보존했다. 앱 구성 파일의 승인 해시는 확대하지 않았다.
-
-원본 PR은 Pear 코어가 오디오 소스를 만든 직후 이벤트를 보내도록 수정한다. 기존 3.12.0/3.12.1 설치본에는 그 이벤트가 없어서 `src/local-entry.js`가 기존처럼 `createMediaElementSource`를 감싸 같은 이벤트를 동기적으로 전달한다. 오디오 그래프·전환 엔진은 PR과 같다. 중지 시 이 어댑터의 훅을 복원하며, 이후 다른 플러그인이 설치한 훅은 덮어쓰지 않는다. Crossfade가 켜져 있으면 갭리스 전환을 시작하지 않는다. 원본 PR의 기본 비활성 플러그인 메뉴·번역 등록은 설치형 패치의 UI에 추가하지 않는다.
-
-검증 명령은 다음과 같다. 빌드·검증은 저장소 파일을 대상으로 한다. Node 24.23.0, Playwright 1.65.1, Electron 45.3.2에서 전체 검사를 수행했다. `npm ci`는 의존성을 독립적으로 설치하는 새 체크아웃에서 실행한다. 기존 작업 공간의 `node_modules`가 Junction이면 공유 의존성을 사용한다.
+- **Listen on Windows.** Read the [setup and rollback guide](docs/windows.md) first. The patch modifies `app.asar`. The launcher can also change two shortcuts. Compatibility depends on the build hashes for Pear Desktop 3.12.0 and 3.12.1.
+- **Play saved playlists in order.** The sidebar ▶ button starts at the first track in saved order. Shuffle inside the playlist remains available.
+- **Run the tests without modifying Pear.** From a fresh clone with Node.js 24, npm and Python 3.10+ on Windows, run the following commands. The Electron fixtures use generated audio and isolated profiles.
 
 ```powershell
 npm ci
-npm run build
 npm run check
 npm run check:repair
 npm test
 ```
 
-이식 초기의 41개 PR 검사는 격리된 숨김·음소거 Electron 창과 합성 WAV/Opus·가짜 응답을 사용했다. 현재도 추가 2개 설치 묶음 검사가 초기 오디오 연결·훅 복원과 사이드바 동작을 확인한다. 복구 검사는 임시 모형 앱에서 교체·롤백하고, `--original-archive`로 별도 원본 백업을 주면 그 복사본도 검사한다. 실계정·장시간 청취와 다른 운영체제는 각각 별도 검증 범위다.
+## Limits
 
-이번 이식판은 Windows에서 **43개 전체 검사 통과**, Node 22.12.0·23.1.0에서 각각 단위·제어 회귀 검사 **28개 통과**, 모형 앱과 원본 Pear 3.12.1 백업의 복사본에서 재적용·반복 실행·바이트 일치 롤백을 확인했다. 구버전 Node 검사는 이미 설치된 동일 테스트 도구로 실행했으며, 모든 Node 버전에서 새 의존성 설치를 검증했다는 뜻은 아니다. 12개 엔진·픽스처·테스트 파일은 타입 제거와 모듈 경로 변경 후 PR 커밋의 원본 파일과 일치하는지도 확인했다.
+- Only natural queue advances are supported. Turn off Crossfade. Manual skips, seeks, playback-rate changes, ads and queue edits can interrupt preparation.
+- A bridge needs at least seven seconds of decoded audio. Tracks around five seconds long cannot reliably play gaplessly on both sides. A slow preload can still miss a longer track's end.
+- Missing data, buffering, uncertain waveform matches or changes to the player's undocumented interfaces can leave a gap. The 0-sample result applies to the tested conditions.
+- This project contains patch code, tests and recovery tools. It does not include Pear Desktop, recordings or account data. Check the [YouTube Terms of Service](https://www.youtube.com/static?template=terms) before using it.
 
-## 저장소에서 복구하기
+## License
 
-1. Windows의 사용자별 기본 경로에 Pear Desktop을 설치한다. 대상 실행 파일은 `%LOCALAPPDATA%\Programs\youtube-music\YouTube Music.exe`다. Python 3.10 이상이 필요하며, Python이 기본 위치나 PATH에 없다면 `PEAR_PATCH_PYTHON`에 신뢰하는 로컬 `python.exe`의 전체 경로를 지정한다.
-2. 기존 MR4 설정이 있는 PC라면 저장소의 `support` 파일을 기존 MR4 지원 폴더에 복사한다. 기존 모드 설정과 설치 기록, 백업은 보관한다. 새 PC에서는 `support` 폴더를 이동하지 않을 위치에 둔다. 이 저장소에는 MR4 스피커 모드 바로가기나 시스템 EQ 설정이 포함되어 있지 않다.
-3. 바로가기를 처음 연결하거나, 업데이트 뒤 **Win+S → YouTube Music**이 복구 검사를 건너뛰면 Windows PowerShell에서 다음을 실행한다. 이미 연결된 바로가기와 기존 백업을 확인하고, 필요한 경우에만 실행 대상을 복구한다. 검색 항목이 Pear 실행 파일로 다시 연결되지 않도록 바로가기 설정도 적용한다.
-
-   ```powershell
-   .\tools\Connect-PearShortcuts.ps1 -SupportDirectory 'C:\path\to\support'
-   ```
-
-4. 바탕화면이나 **Win+S → YouTube Music**으로 앱을 연다. 시작할 때 복구 도구가 설치 상태를 확인한다. 이미 패치돼 있으면 그대로 열고, 검증한 앱 코드와 맞는 새 설치 파일이면 앱을 백업한 뒤 패치를 적용한다.
-
-## 업데이트와 롤백
-
-`support/pear-gapless-recipe.json`에 검증한 앱 구성 파일과 두 패치가 들어 있는 파일의 해시가 있다. 호환성 검사를 통과하면 **곡 전환과 사이드바 순서 재생을 함께 적용**한다. 새 버전의 코드가 승인 목록에 없으면 두 패치를 건너뛰고, Pear를 연 뒤 같은 빌드에서 한 번만 알려준다. MR4 복구는 별도의 기존 조건을 적용한다. **Pear Desktop 3.12.0과 3.12.1**을 검증했다. 3.12.1에서는 두 기능을 실제 재생으로 확인했고, 원본 설치 파일의 복사본으로 재적용과 롤백을 확인했다.
-
-다음 업데이트에서 패치가 건너뛰어지면 새 패키지의 호환성을 먼저 시험한다. 버전 번호만 올려서 승인하지 않는다. 검증용 복사본에서 `repair-ytm-extension.py prepare`로 설치 후보를 만들 수 있다. `prepare`는 대상 앱 파일을 교체하지 않으며, 실제 교체는 `commit`에서만 한다.
-
-현재 패치는 Pear가 미디어 오디오 소스를 만들기 **전에** 실행돼야 한다. 복구 도구가 곡 전환·순서 재생 패치를 MR4 확장과 앱 렌더러보다 먼저 삽입한다. 앱의 원래 오디오 소스가 연결하는 전방·후방·플러그인 출력을 같은 네이티브 오디오 버스로 전달하고, 앱이 소유한 AudioContext를 패치 정리 과정에서 닫지 않는다. 이미 변조된 설치본에 파일을 중복 추가하지 말고, 원본 설치 파일에 복구 도구를 사용한다.
-
-## 파형 동기화 개선 검증
-
-2026-12-04에 Pear Desktop 3.12.1에서 실시간 미리 불러오기와 실제 Windows 출력 파형을 비교했다. 기존 방식에서 약 10.6ms 반복이 관찰됐고, 안정화 조건을 추가한 개선판의 반복 시험 2회와 연속 재생 시험에서는 전환 전후 건너뜀·반복이 0.0ms로 측정됐다. 마지막 연속 전환에서는 전환 주변의 추가 무음이 검출되지 않았고, 음량 변화는 약 -0.003dB였다. 이 결과는 시험한 곡과 환경에 한정되며 모든 곡이나 네트워크 상태의 무공백을 보장하지 않는다.
-
-일시정지 후 기본 오디오 경로 복구와 재생 재개, 바탕화면·Windows 검색 바로가기 실행을 확인했다. 원본 3.12.1 설치 파일의 복사본으로 두 패치의 재적용, 반복 실행, 원본 바이트와 일치하는 롤백도 확인했다. 이번 파형 동기화 개선의 실제 재생 검증 버전은 3.12.1이다.
-
-2026-12-06에 간헐적 노이즈 보고를 받아, 별도 `captureStream()` 출력과 추가 AudioContext를 제거하고 Pear의 기존 오디오 엔진 안에서 전환하도록 수정했다. 패치 일시 해제 뒤 재발하지 않았다는 관찰만으로 원인을 확정하지 않는다. 수정판의 실제 재생에서 오디오 컨텍스트 1개를 확인했고, 일시정지와 재개 동작을 확인했다. 앞선 기록은 기본 재생의 실시간 출력을 비교 기준으로 삼았으므로, 그 기준 자체의 시간 변동과 패치의 위치 오차를 구분해야 한다.
-
-최종판은 디코딩된 고정 PCM 샘플과 Windows WASAPI 콜백 출력을 RAM에서 비교했다. 두 곡 쌍의 전환 전 1.6초부터 전환 후 2초까지 여러 구간에서 중앙값 위치 변화는 0ms, 최대 변화는 각각 0.125ms와 0.25ms였다(비교 표본율 8kHz). 콜백 상태에 녹음 버퍼 손실은 보고되지 않았다. 곡 하나를 끝까지 재생한 뒤 이어지는 전환도 포함한다. 오디오 파일은 저장소에 포함하지 않는다. 간헐 증상의 장시간 무재발이나 원인 해결을 확정한 결과는 아니다. 이번 실제 재생 검증은 Pear 3.12.1에서 수행했다.
-
-다음 간단한 검사는 이식한 파형 모듈의 위치 일치·무음·반복 파형 거부와, 실제 설치용 묶음의 기존 전방·후방 연결 전달·중복 실행 방지·훅 복원을 검사한다. Node.js 18 이상으로 실행할 수 있다. 전환 시각·취소·복구·실제 AudioNode 정리는 위 전체 회귀 검사에서 다룬다. 실제 앱 재생·청취 검증은 별도로 수행한다.
-
-```powershell
-node --check .\support\pear-gapless-renderer.js
-node .\tests\check-waveform-alignment.cjs
-node .\tests\check-audio-routing.cjs
-```
-
-## 설치 백업으로 롤백하기
-
-설치 전 앱은 로컬 지원 폴더의 `app-backups`에 남는다. 복구 실행으로 적용한 변경을 되돌릴 때는 Pear를 완전히 종료하고, 같은 지원 폴더의 최신 복구 계획이 해당 설치와 일치하는지 확인한 뒤 다음을 실행한다. 이후 다시 같은 바로가기로 실행하면 복구 검사가 재실행된다. 원래 실행 방식으로 돌아가려면 로컬 `pear-original-shortcuts`의 각 백업을 해당 바탕화면·시작 메뉴 위치에 복사한다.
-
-```powershell
-python .\support\repair-ytm-extension.py rollback --support .\support --plan .\support\staging\repair-plan.json
-```
+[MIT](LICENSE). The [original Pear Desktop notice](src/gapless/LICENSE) is preserved. The [source manifest](src/gapless/upstream.json) records the TypeScript revision and the hashes of the ported modules and tests.
