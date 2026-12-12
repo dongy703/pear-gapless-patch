@@ -27,8 +27,8 @@ async function setup(order = [
 	"C"
 ], audioSampleRate = 48e3, contentLength) {
 	await page.evaluate(async ({ modules, order, audioSampleRate, contentLength }) => {
-		const { regressionHarness } = await import(modules["gapless-regression"]);
-		await regressionHarness(modules, order, audioSampleRate, contentLength);
+		const fixture = await import(modules["gapless-regression"]);
+		await fixture.regressionHarness(modules, order, audioSampleRate, contentLength);
 	}, {
 		modules,
 		order,
