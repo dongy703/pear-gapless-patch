@@ -177,6 +177,8 @@ test("an explicit player pause at the interlude end prevents a new bridge", asyn
 	const paused = await page.evaluate(() => {
 		harness.model.playerState = 2;
 		harness.model.ended = true;
+		harness.model.clock += .1;
+		harness.model.mediaTime += .1;
 		harness.end();
 		return harness.snapshot();
 	});
@@ -185,6 +187,8 @@ test("an explicit player pause at the interlude end prevents a new bridge", asyn
 		active: false,
 		reason: "paused"
 	});
+	expect(paused.gate).toBe(0);
+	expect(paused.delay).toBe(0);
 });
 for (const [duration, minimum] of [
 	[13, 2],

@@ -529,6 +529,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 				if (active && video.playbackRate !== 1) holdNativeRate(1);
 				else if (!active && nativeRateHold?.rate === 1) restoreNativeRate();
 			},
+			updateRetained,
 			refresh() {
 				result.update();
 			},
@@ -1616,10 +1617,13 @@ function createGaplessPlayback(isBlocked = () => false) {
 			merger = undefined;
 			mutedSink = undefined;
 		}
-		function startBridge() {
+		function startBridge(event) {
 			const queuedId = successor(queue, currentId)?.videoId;
 			if (source || terminal) return;
 			if (playerPaused(p, video)) {
+				// The player can pause before the media element reports it. Mute the
+				// previous handoff's delayed tail now, without waiting for a poll.
+				output?.updateRetained(p, event);
 				stop("paused");
 				return;
 			}
@@ -1946,7 +1950,7 @@ function createGaplessPlayback(isBlocked = () => false) {
 			if (type === "ended" && track === "current" && ended == null) {
 				ended = time();
 				try {
-					startBridge();
+					startBridge(event);
 				} catch {
 					stop("bridge could not start");
 				}
