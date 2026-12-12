@@ -705,9 +705,10 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		if (info?.video_id !== lastVideo || position + 10 < lastPosition) attemptedNext = undefined;
 		lastVideo = info?.video_id;
 		lastPosition = position;
-		if (!p || !info?.video_id || !video || video.paused || video.muted || video.playbackRate !== 1 || typeof p.preloadVideoByPlayerVars !== "function" || p?.classList.contains("ad-showing")) return;
+		if (!p || !info?.video_id || !video || video.paused || video.ended || video.muted || video.playbackRate !== 1 || typeof p.preloadVideoByPlayerVars !== "function" || p?.classList.contains("ad-showing")) return;
 		if (!nativeGraphs.has(video)) return;
 		if (!canPrepare(p.getDuration?.(), position, preloadWindow + 2)) return;
+		if (playerPaused(p, video)) return;
 		const queue = document.querySelector("#queue")?.queue;
 		const next = successor(queue, info.video_id);
 		if (!next?.videoId || next.videoId === info.video_id || next.videoId === attemptedNext) return;
@@ -780,7 +781,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		let lastAdjust = -Infinity, corrections = 0;
 		const events = [];
 		if (output && output.video !== video) output.release();
-		const usingOutput = !!output;
+		let ownsOutput = false;
 		const ctx = nativeGraphs.get(video).context;
 		const analysisInterval = analysisFrames / ctx.sampleRate;
 		const evidenceWindow = Math.max(1.8, 42 * analysisInterval);
@@ -1304,6 +1305,10 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		function startBridge() {
 			const queuedId = successor(queue, currentId)?.videoId;
 			if (source || terminal) return;
+			if (playerPaused(p, video)) {
+				stop("paused");
+				return;
+			}
 			if (queuedId !== next.videoId) {
 				stop("next item changed");
 				return;
@@ -1316,9 +1321,11 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				});
 				return;
 			}
+			const tail = output?.delay.delayTime.value ?? 0;
 			if (!output) {
 				output = makeOutput(video, ctx);
 			}
+			ownsOutput = true;
 			output.setTrack(next.videoId);
 			gain = output.master;
 			source = ctx.createBufferSource();
@@ -1329,7 +1336,6 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			stride = Math.max(1, Math.round(clip.sampleRate / 6e3));
 			sampleRate = ctx.sampleRate / stride;
 			reference = sample(clip.getChannelData(0));
-			const tail = usingOutput ? output.delay.delayTime.value : 0;
 			bridgeAt = ctx.currentTime + tail;
 			nativeResource = readNativeResource(video);
 			nativeEmpty = video.readyState === 0;
@@ -1670,7 +1676,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			for (const name of eventNames) video.removeEventListener(name, onMedia, name === "ended");
 			video.removeEventListener("seeked", onSeeked);
 			video.removeEventListener("volumechange", onVolume);
-			if (output) {
+			// A cancelled preload must not drop the previous handoff's remaining
+			// audio delay or unmute a position held during a player pause.
+			if (output && ownsOutput) {
 				if (nativeOutputStarted && reason !== "external seek" && reason !== "native player changed" && reason !== "queue changed" && reason !== "disabled") output.retain(p, {
 					cursor: nativeGateCursor,
 					event
@@ -1754,7 +1762,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				completeHandoff();
 				return;
 			}
-			if (preload == null && track === "current" && canPrepare(p.getDuration(), p.getCurrentTime(), preloadWindow)) {
+			if (preload == null && track === "current" && ended == null && !playerPaused(p, video) && canPrepare(p.getDuration(), p.getCurrentTime(), preloadWindow)) {
 				const endpoint = next.navigationEndpoint?.watchEndpoint;
 				const vars = {
 					video_id: next.videoId,
