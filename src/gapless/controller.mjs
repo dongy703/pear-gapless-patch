@@ -1199,14 +1199,25 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				recoverPosition();
 				return;
 			}
+			const remaining = clip.duration - near;
+			const rechecking = seekDone && !recovery && !handoff && remaining <= 1.6;
 			if (!nativeConfirmed) {
 				measureNativeAudio(nativeProbe, playbackTime, output.delay.delayTime.value);
 				nativeConfirmed = Boolean(sourceEvidence && sourceEvidence.count >= 6 && sourceEvidence.at - sourceEvidence.firstAt >= .48 * sampleRate);
-				if (nativeConfirmed) {
-					if (recovery) recoverPosition();
-					else startAlignmentSeek(near);
+				// After an alignment seek, re-check identity and alignment together
+				// near the end. Only compare fresh, independently verified blocks.
+				if (!rechecking) {
+					if (nativeConfirmed) {
+						if (recovery) recoverPosition();
+						else startAlignmentSeek(near);
+					}
+					return;
 				}
-				return;
+				if (sourceEvidence?.time !== playbackTime) {
+					lastAlignedBlock = undefined;
+					alignedWindows.length = 0;
+					return;
+				}
 			}
 			if (recovery || startAlignmentSeek(near)) return;
 			const a = match(sample(inputBuffer.getChannelData(0)), near);
@@ -1214,7 +1225,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			const b = nativeAudio?.match;
 			if (!b && measureNativeAudio(nativeProbe, playbackTime, output.delay.delayTime.value) === "mismatch") {
 				nativeConfirmed = false;
-				invalidateAlignment();
+				// A waveform mismatch invalidates all evidence but doesn't itself
+				// queue stale audio like a seek, stall or source replacement.
+				invalidateAlignment(undefined, !rechecking);
 			}
 			if (handoff) {
 				// Through bookkeeping, reject a fresh contradiction. After the gate
@@ -1233,19 +1246,32 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				const lastAligned = alignedWindows.at(-1);
 				if (lastAligned !== undefined && playbackTime - lastAligned > evidenceGap) alignedWindows.length = 0;
 				while (alignedWindows.length && playbackTime - alignedWindows[0] > evidenceWindow) alignedWindows.shift();
+				// If unique audio returns late, verify continuity while the prefix
+				// still covers the native output. Require both probes to advance by
+				// one block (within one render quantum) with a tighter offset.
+				const follows = (frames) => {
+					const advance = frames * stride;
+					return Math.abs(advance - analysisFrames) <= 128;
+				};
+				const previousRun = lastAlignedBlock && lastAligned != null && playbackTime - lastAligned < 1.5 * analysisInterval && follows(a.at - lastAlignedBlock.prefix) && follows(b.at - lastAlignedBlock.native) ? lastAlignedBlock.tightRun : 0;
+				const tightRun = Math.abs(delta) < 5e-4 ? previousRun + 1 : 0;
 				alignedWindows.push(playbackTime);
 				lastAlignedBlock = {
 					prefix: a.at,
-					native: b.at
+					native: b.at,
+					tightRun
 				};
-				if (alignedWindows.length < 24 || near < 5 || near + .22 >= clip.duration) return;
+				if (!nativeConfirmed || near < 5 || remaining <= .22) return;
+				if (alignedWindows.length < 24 && (remaining > 1 || tightRun < 12 || tightRun * analysisInterval < .48)) return;
 				const at = ctx.currentTime + .075;
 				handoff = {
 					at,
 					diagnostic: {
 						differenceMs: Math.round(delta * 1e4) / 10,
 						handoffEpoch: Date.now() + 75,
-						quality: Math.round(Math.min(a.quality, b.quality) * 100)
+						quality: Math.round(Math.min(a.quality, b.quality) * 100),
+						matches: alignedWindows.length,
+						tightRun
 					}
 				};
 				bridgeGate.gain.setValueAtTime(0, at);
@@ -1255,7 +1281,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			}
 			alignedWindows.length = 0;
 			lastAlignedBlock = undefined;
-			if (++corrections > 10) return;
+			if (!nativeConfirmed || ++corrections > 10) return;
 			const requestedDelay = output.delay.delayTime.value + delta;
 			if (requestedDelay >= 0 && requestedDelay < 1) {
 				output.delay.delayTime.value = requestedDelay;
@@ -1428,13 +1454,13 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				nativeSeek = undefined;
 			}
 		}
-		function invalidateAlignment(event) {
+		function invalidateAlignment(event, drain = true) {
 			analysisReady = false;
 			sourceEvidence = undefined;
 			if (recovery?.probe) recovery.probe.verifiedAt = undefined;
 			alignedWindows.length = 0;
 			lastAlignedBlock = undefined;
-			if (monitor) drainOnResume = true;
+			if (monitor && drain) drainOnResume = true;
 			if (!handoff) return;
 			observeNativeOutput();
 			if (nativeOutputStarted) {

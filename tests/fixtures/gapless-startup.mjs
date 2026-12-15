@@ -30,7 +30,8 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const fragment = variation === "fragment startup" ? "#t=15" : variation === "decimal fragment startup" ? "#t=15." : variation === "repeated fragment startup" ? "#t=15&t=25" : undefined;
 	const fragmentPosition = variation === "repeated fragment startup" ? 25 : 15;
 	const heldReload = seekBeforePlaying || seekDuringLoad || variation === "held reload" || firstSeekWithoutId || variation === "held reload with delayed seeked" || supersededCorrection || restartedCorrection || variation === "newer held seek" || fragment != null;
-	const nativeDuration = seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : 12;
+	const lateAlignment = variation === "late alignment";
+	const nativeDuration = seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : lateAlignment ? 16 : 12;
 	Object.assign(player, {
 		getVideoData: () => ({ video_id: model.hasTrackId ? model.id : undefined }),
 		getPlayerState: () => model.state,
@@ -42,12 +43,12 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 		videoId,
 		selected: videoId === model.id
 	} })) } });
-	const context = new AudioContext();
+	const context = new AudioContext(lateAlignment ? { sampleRate: 48e3 } : {});
 	const createDelay = context.createDelay.bind(context);
 	let delay;
 	context.createDelay = (maximum) => delay = createDelay(maximum);
-	const buffer = context.createBuffer(1, context.sampleRate * 12, context.sampleRate);
-	const samples = heldReload ? new Float32Array(context.sampleRate * nativeDuration) : buffer.getChannelData(0);
+	const buffer = context.createBuffer(1, Math.round(context.sampleRate * (lateAlignment ? 10.233 : 12)), context.sampleRate);
+	const samples = heldReload || lateAlignment ? new Float32Array(context.sampleRate * nativeDuration) : buffer.getChannelData(0);
 	let seed = 23;
 	const nextBytes = new ArrayBuffer(44 + samples.length * 2), view = new DataView(nextBytes);
 	const word = (at, value) => [...value].forEach((character, index) => view.setUint8(at + index, character.charCodeAt(0)));
@@ -67,12 +68,16 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	for (let index = 0; index < samples.length; index++) {
 		seed = Math.imul(seed, 1664525) + 1013904223 >>> 0;
 		const level = variation === "rate change during player pause" && index < context.sampleRate * .6 ? .2 : 1;
-		const noise = (seed / 4294967295 - .5) * 12e3 * level;
+		// Allow initial alignment, then make individual blocks ambiguous until
+		// the last second of the prefix. Both sources contain the same signal.
+		const time = index / context.sampleRate;
+		let noise = (seed / 4294967295 - .5) * 12e3 * level;
+		if (lateAlignment && time >= 4 && time < 9.14) noise = 5e3 * Math.sin(2 * Math.PI * 250 * time);
 		const value = Math.round(pauseMs == null ? noise : noise * .4 + (samples[index - 1] ?? 0) * 32768 * .6);
 		samples[index] = value / 32768;
 		view.setInt16(44 + index * 2, value, true);
 	}
-	if (heldReload) buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
+	if (heldReload || lateAlignment) buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
 	context.decodeAudioData = async () => buffer;
 	window.fetch = async (input) => {
 		const from = Number(new URL(String(input)).searchParams.get("range").split("-")[0]);
@@ -551,6 +556,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	let resumeTimer;
 	let loadingStarted;
 	try {
+		const boundaryOutput = lateAlignment ? await recordOutput() : undefined;
 		const loadingOutput = !explicitPause && pauseMs == null && variation == null ? await recordOutput() : undefined;
 		video.src = urls[0];
 		await video.play();
@@ -599,6 +605,22 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 				model.state = 1;
 			}).catch(console.error);
 		}, Math.max(0, nativeStartAt - performance.now()));
+		let continuity;
+		if (boundaryOutput) {
+			const start = loadingStarted.audioTime;
+			await until(() => context.currentTime >= start + 11.5, "No boundary PCM");
+			const pcm = await boundaryOutput.read(start + 9.25);
+			const first = matchWaveform(samples, pcm.slice(0, 512), 9.25, context.sampleRate);
+			const last = matchWaveform(samples, pcm.slice(-512), 11, context.sampleRate);
+			if (!first || !last) throw Error("Missing PCM on either side of the prefix end");
+			let silentFrames = 0;
+			for (let i = 0; i + 128 <= pcm.length; i += 128) if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
+			continuity = {
+				silentFrames,
+				extraFrames: pcm.length - 512 - (last.at - first.at),
+				status: controller.status()
+			};
+		}
 		const logicalPause = variation === "player pause before native pause" || variation === "seek during player pause" || variation === "seek on resume from player pause" || variation === "rate change during player pause";
 		const pauseBeforeNativePause = logicalPause ? await measurePauseBeforeNativePause() : undefined;
 		let nativeEnergyAfter;
@@ -608,13 +630,14 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			model.state = 2;
 			await until(() => !controller.status().active, "Player pause ignored");
 		} else if (!logicalPause) {
-			await until(() => !controller.status().active && (controller.status().successes === 1 || pauseMs != null && controller.status().reason === "native handoff interrupted"), "Native output did not take over");
+			await until(() => !controller.status().active && (lateAlignment || controller.status().successes === 1 || pauseMs != null && controller.status().reason === "native handoff interrupted"), "Native output did not take over");
 			// Make sure the analyser is measuring native output after the handoff.
 			const freshNativeAudioAt = context.currentTime + analyserWindow;
 			await until(() => !video.paused && !video.seeking && video.readyState >= 3 && context.currentTime >= freshNativeAudioAt && (nativeEnergyAfter = energy()) > 1e-5, "No audible native output after handoff");
 		}
 		const pauseContinuity = pauseMs == null ? undefined : await measurePause(pauseMs);
 		return {
+			continuity,
 			pauseContinuity,
 			pauseBeforeNativePause,
 			nativePausedDuringLoading,
