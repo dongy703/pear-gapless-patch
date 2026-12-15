@@ -1,12 +1,25 @@
 import { prepareNativeGraph, resetNativeGraph, watchTrackEnd } from "./audio-graph.mjs";
 import { consumeMediaBody } from "./stream.mjs";
 import { MAX_PREFIX_BYTES, UmpParser } from "./ump.mjs";
-import { downsample, inspectWaveform, matchWaveform } from "./waveform.mjs";
+import { downsample, inspectWaveform } from "./waveform.mjs";
 const seekTolerance = .02;
 const analysisFrames = 2048;
 const transitionTimeoutMs = 15e4;
 const recoveryTimeoutMs = 1e3;
 const preloadWindow = 42;
+// Compare the two live paths at zero lag. A periodic block can agree here
+// without uniquely identifying a position in the cached track.
+function coincidentAudio(a, b) {
+	let aa = 0, bb = 0, ab = 0;
+	for (let i = 1; i < a.length; i++) {
+		const x = a[i] - a[i - 1];
+		const y = b[i] - b[i - 1];
+		aa += x * x;
+		bb += y * y;
+		ab += x * y;
+	}
+	return aa > 2e-5 && bb > 2e-5 && ab >= .999 * Math.sqrt(aa * bb);
+}
 function canPrepare(duration, position, windowSeconds) {
 	// A short track may spend its first five seconds or more in the previous
 	// handoff. Give it a late chance to preload, without changing long tracks.
@@ -787,6 +800,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		let nativeEmpty = false;
 		let nativeConfirmed = false;
 		let sourceEvidence;
+		let openingAnchor;
 		let decodedBytes = 0, decoding = false, retriedDecode = false;
 		const parts = new Map();
 		let seekAt;
@@ -798,6 +812,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		let nativeOutputStarted = false;
 		let nativeGateCursor;
 		const alignedWindows = [];
+		let pairedRun = 0, pairedSince = 0, pairedMatches = 0;
 		let lastAlignedBlock;
 		let sampleRate = 6e3, stride = 1;
 		let reference = new Float32Array();
@@ -1077,7 +1092,6 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			"emptied"
 		];
 		const sample = (data) => downsample(data, stride);
-		const match = (probe, near) => matchWaveform(reference, probe, near, sampleRate);
 		function ownsSeek() {
 			if (!pendingSeek) return false;
 			const position = video.currentTime;
@@ -1178,6 +1192,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			if (ctx.currentTime < drainUntil || playbackTime < drainUntil || Math.min(ctx.currentTime, playbackTime) - lastAdjust < .3 || !Number.isFinite(playbackTime) || playbackTime - lastAnalysisBlock < analysisInterval / 2) return;
 			// ScriptProcessor dispatch can batch several callbacks stamped with the
 			// same playback time and backed by a reused audio block.
+			const spacing = playbackTime - lastAnalysisBlock;
 			lastAnalysisBlock = playbackTime;
 			const near = ctx.currentTime - bridgeAt;
 			if (near < .1) return;
@@ -1202,8 +1217,12 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			const remaining = clip.duration - near;
 			const rechecking = seekDone && !recovery && !handoff && remaining <= 1.6;
 			if (!nativeConfirmed) {
-				measureNativeAudio(nativeProbe, playbackTime, output.delay.delayTime.value);
-				nativeConfirmed = Boolean(sourceEvidence && sourceEvidence.count >= 6 && sourceEvidence.at - sourceEvidence.firstAt >= .48 * sampleRate);
+				// A repeated render quantum at the edge of a periodic block can
+				// masquerade as a unique onset. Use the interior for initial identity
+				// only. Alignment and recovery still check the full block.
+				const edge = seekAt == null && !recovery ? Math.ceil(128 / stride) : 0;
+				measureNativeAudio(nativeProbe.subarray(edge, nativeProbe.length - edge), playbackTime, output.delay.delayTime.value);
+				nativeConfirmed = Boolean(sourceEvidence && (sourceEvidence.count >= 6 && sourceEvidence.at - sourceEvidence.firstAt >= .48 * sampleRate || confirmsSparseOpening(sourceEvidence)));
 				// After an alignment seek, re-check identity and alignment together
 				// near the end. Only compare fresh, independently verified blocks.
 				if (!rechecking) {
@@ -1220,10 +1239,17 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				}
 			}
 			if (recovery || startAlignmentSeek(near)) return;
-			const a = match(sample(inputBuffer.getChannelData(0)), near);
+			const prefixProbe = sample(inputBuffer.getChannelData(0));
+			const prefixAudio = inspectWaveform(reference, prefixProbe, near, sampleRate);
+			const a = prefixAudio?.match;
 			const nativeAudio = inspectWaveform(reference, nativeProbe, near, sampleRate);
 			const b = nativeAudio?.match;
-			if (!b && measureNativeAudio(nativeProbe, playbackTime, output.delay.delayTime.value) === "mismatch") {
+			// A discontinuity in the analyser can spoil both copies of a block.
+			// If even the cached path cannot locate it, identical live signals
+			// are inconclusive about position, not a change of native source.
+			const sameSignal = nativeConfirmed && seekDone && coincidentAudio(prefixProbe, nativeProbe);
+			const ambiguousPair = !a && !b && sameSignal;
+			if (!b && !ambiguousPair && measureNativeAudio(nativeProbe, playbackTime, output.delay.delayTime.value) === "mismatch") {
 				nativeConfirmed = false;
 				// A waveform mismatch invalidates all evidence but doesn't itself
 				// queue stale audio like a seek, stall or source replacement.
@@ -1233,13 +1259,28 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				// Through bookkeeping, reject a fresh contradiction. After the gate
 				// has opened, rejection leaves playback with the native player.
 				// Queued copies of the last aligned prefix block provide no evidence.
-				if (a && lastAlignedBlock && advancesByBlock(lastAlignedBlock.prefix, a.at) && (nativeAudio?.silent || b && Math.abs(b.at - a.at) >= .0015 * sampleRate)) invalidateAlignment();
+				// A new repeated block may have no unique location. It still
+				// contradicts the switch if the two live signals no longer agree.
+				if (!prefixAudio && !sameSignal || a && lastAlignedBlock && advancesByBlock(lastAlignedBlock.prefix, a.at) && (nativeAudio?.silent || b && Math.abs(b.at - a.at) >= .0015 * sampleRate)) invalidateAlignment();
 				return;
 			}
+			// A repeated passage can hide the absolute position until just before
+			// exhaustion. Count simultaneous waveform agreement only after the
+			// seek, and require unique advancing matches again before switching.
+			if (rechecking && (ambiguousPair || pairedRun && sameSignal && a && b && a.at === b.at)) {
+				pairedRun = Math.abs(spacing - analysisInterval) <= analysisInterval / 4 ? pairedRun + 1 : ambiguousPair ? 1 : 0;
+				if (pairedRun === 1) {
+					pairedSince = playbackTime;
+					pairedMatches = 0;
+				}
+			} else pairedRun = 0;
 			if (!a || !b) return;
 			const delta = (b.at - a.at) / sampleRate;
 			if (Math.abs(delta) < .0015) {
-				if (lastAlignedBlock && (!advancesByBlock(lastAlignedBlock.prefix, a.at) || !advancesByBlock(lastAlignedBlock.native, b.at))) return;
+				if (lastAlignedBlock && (!advancesByBlock(lastAlignedBlock.prefix, a.at) || !advancesByBlock(lastAlignedBlock.native, b.at))) {
+					pairedRun = 0;
+					return;
+				}
 				// Repeated notes can give a block several equally plausible positions.
 				// Count recent unique matches across short gaps, with a fresh match at
 				// the switch. A confirmed mismatch below clears the entire run.
@@ -1249,12 +1290,15 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				// If unique audio returns late, verify continuity while the prefix
 				// still covers the native output. Require both probes to advance by
 				// one block (within one render quantum) with a tighter offset.
-				const follows = (frames) => {
-					const advance = frames * stride;
-					return Math.abs(advance - analysisFrames) <= 128;
-				};
-				const previousRun = lastAlignedBlock && lastAligned != null && playbackTime - lastAligned < 1.5 * analysisInterval && follows(a.at - lastAlignedBlock.prefix) && follows(b.at - lastAlignedBlock.native) ? lastAlignedBlock.tightRun : 0;
+				const previousRun = lastAlignedBlock && lastAligned != null && playbackTime - lastAligned < 1.5 * analysisInterval && followsBlock(a.at - lastAlignedBlock.prefix) && followsBlock(b.at - lastAlignedBlock.native) ? lastAlignedBlock.tightRun : 0;
 				const tightRun = Math.abs(delta) < 5e-4 ? previousRun + 1 : 0;
+				// Permit one unlocatable block inside otherwise uninterrupted live
+				// agreement. Both reference positions must advance across it.
+				if (pairedRun) {
+					if (previousRun) pairedMatches++;
+					else if (lastAlignedBlock && lastAligned != null && playbackTime - lastAligned > 1.5 * analysisInterval && playbackTime - lastAligned < 2.5 * analysisInterval && followsBlock((a.at - lastAlignedBlock.prefix) / 2) && followsBlock((b.at - lastAlignedBlock.native) / 2)) pairedMatches = Math.min(pairedMatches, lastAlignedBlock.tightRun) + 1;
+					else pairedMatches = 1;
+				}
 				alignedWindows.push(playbackTime);
 				lastAlignedBlock = {
 					prefix: a.at,
@@ -1262,7 +1306,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 					tightRun
 				};
 				if (!nativeConfirmed || near < 5 || remaining <= .22) return;
-				if (alignedWindows.length < 24 && (remaining > 1 || tightRun < 12 || tightRun * analysisInterval < .48)) return;
+				const distinct = tightRun >= 12 && tightRun * analysisInterval >= .48;
+				const paired = pairedRun >= 12 && pairedRun * analysisInterval >= .48 && playbackTime - pairedSince + analysisInterval >= .48 && tightRun >= 2 && pairedMatches >= 6 && pairedMatches * analysisInterval >= .24;
+				if (alignedWindows.length < 24 && (remaining > 1 || !distinct && !paired)) return;
 				const at = ctx.currentTime + .075;
 				handoff = {
 					at,
@@ -1271,7 +1317,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 						handoffEpoch: Date.now() + 75,
 						quality: Math.round(Math.min(a.quality, b.quality) * 100),
 						matches: alignedWindows.length,
-						tightRun
+						tightRun,
+						pairedRun,
+						pairedMatches: pairedRun ? pairedMatches : 0
 					}
 				};
 				bridgeGate.gain.setValueAtTime(0, at);
@@ -1297,6 +1345,26 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		function advancesByBlock(previous, next) {
 			return next - previous >= analysisFrames / (2 * stride);
 		}
+		function followsBlock(frames) {
+			const advance = frames * stride;
+			return Math.abs(advance - analysisFrames) <= 128;
+		}
+		// A delayed start may expose only short, distinctive bursts before the
+		// prefix ends. Require two runs of three strong matches on the same
+		// timeline. This can start alignment, never authorize the output gate.
+		function confirmsSparseOpening(evidence) {
+			if (seekAt != null || recovery || evidence.strongRun < 3) return false;
+			const { at, time } = evidence;
+			if (!openingAnchor || time - openingAnchor.time > evidenceWindow) {
+				openingAnchor = {
+					at,
+					time
+				};
+				return false;
+			}
+			const progress = (at - openingAnchor.at) / sampleRate;
+			return progress >= Math.max(.48, 3 * analysisInterval) && Math.abs(progress - (time - openingAnchor.time)) <= 256 / ctx.sampleRate;
+		}
 		function measureNativeAudio(probe, playbackTime, delay) {
 			const expected = Math.max(0, p.getCurrentTime() - delay);
 			const result = Number.isFinite(expected) ? inspectWaveform(reference, probe, expected, sampleRate) : undefined;
@@ -1304,15 +1372,21 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			const matchedTime = matching ? matching.at / sampleRate : Infinity;
 			if (result?.mismatch || matching && Math.abs(matchedTime - expected) > .45) {
 				sourceEvidence = undefined;
+				openingAnchor = undefined;
 				return "mismatch";
 			}
-			if (sourceEvidence && playbackTime - sourceEvidence.time > evidenceGap) sourceEvidence = undefined;
+			// At low sample rates eight blocks can span most of a second. Keep
+			// separated opening bursts on the stricter clock-checked path.
+			const maxGap = seekAt == null && !recovery ? .35 : evidenceGap;
+			if (sourceEvidence && playbackTime - sourceEvidence.time > maxGap) sourceEvidence = undefined;
 			if (!matching || sourceEvidence && !advancesByBlock(sourceEvidence.at, matching.at)) return;
+			const previousRun = sourceEvidence && playbackTime - sourceEvidence.time < 1.5 * analysisInterval && followsBlock(matching.at - sourceEvidence.at) ? sourceEvidence.strongRun : 0;
 			sourceEvidence = {
 				firstAt: sourceEvidence?.firstAt ?? matching.at,
 				at: matching.at,
 				time: playbackTime,
-				count: (sourceEvidence?.count ?? 0) + 1
+				count: (sourceEvidence?.count ?? 0) + 1,
+				strongRun: matching.quality >= .95 ? previousRun + 1 : 0
 			};
 		}
 		function startAlignmentSeek(near) {
@@ -1456,7 +1530,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 		function invalidateAlignment(event, drain = true) {
 			analysisReady = false;
+			pairedRun = 0;
 			sourceEvidence = undefined;
+			openingAnchor = undefined;
 			if (recovery?.probe) recovery.probe.verifiedAt = undefined;
 			alignedWindows.length = 0;
 			lastAlignedBlock = undefined;
@@ -1727,13 +1803,22 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			if (terminal) return;
 			terminal = true;
 			observeNativeOutput();
+			const unavailable = reason === "native position unavailable" && recovery ? {
+				heardSeconds: recovery.heard,
+				nativeSeconds: p.getCurrentTime(),
+				nativeConfirmed,
+				seekPending: Boolean(pendingSeek)
+			} : undefined;
 			restoreNativePosition(reason);
 			nativeSeek = undefined;
 			pendingSeek = undefined;
 			mediaTimeWatch?.restore();
 			if (!handoffCompleted) {
 				state.fallbacks++;
-				add("fallback", { reason });
+				add("fallback", {
+					reason,
+					...unavailable
+				});
 			}
 			try {
 				source?.stop();

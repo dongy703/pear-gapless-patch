@@ -270,6 +270,9 @@ export async function regressionHarness(modules, order = [
 		silenceTail() {
 			samples.fill(0, samples.length - 1024);
 		},
+		repeatPassage(from, to) {
+			for (let i = toFrame(from); i < toFrame(to); i++) samples[i] = Math.sin(2 * Math.PI * 250 * i / audioSampleRate) * .15;
+		},
 		model,
 		video,
 		context,
@@ -336,6 +339,12 @@ export async function regressionHarness(modules, order = [
 				emitBlock(new Float32Array(native.length), native, model.clock);
 				if (controller.status().active) advance(interval);
 			}
+		},
+		feedRepeatedQuantum(nativeOnly) {
+			const prefix = block(model.clock - .2);
+			const mixed = prefix.slice();
+			mixed.copyWithin(1024, 896, 1920);
+			emitBlock(nativeOnly ? prefix : mixed, mixed, model.clock);
 		},
 		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock, reuseBlock = false) {
 			const initialClock = model.clock;

@@ -31,7 +31,10 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const fragmentPosition = variation === "repeated fragment startup" ? 25 : 15;
 	const heldReload = seekBeforePlaying || seekDuringLoad || variation === "held reload" || firstSeekWithoutId || variation === "held reload with delayed seeked" || supersededCorrection || restartedCorrection || variation === "newer held seek" || fragment != null;
 	const lateAlignment = variation === "late alignment";
-	const nativeDuration = seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : lateAlignment ? 16 : 12;
+	const delayedOpening = variation === "delayed opening" || variation === "sparse opening" || variation === "quiet opening";
+	const shortPrefix = variation === "short prefix";
+	const measureBoundary = lateAlignment || delayedOpening || shortPrefix;
+	const nativeDuration = seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : measureBoundary ? 16 : 12;
 	Object.assign(player, {
 		getVideoData: () => ({ video_id: model.hasTrackId ? model.id : undefined }),
 		getPlayerState: () => model.state,
@@ -43,12 +46,12 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 		videoId,
 		selected: videoId === model.id
 	} })) } });
-	const context = new AudioContext(lateAlignment ? { sampleRate: 48e3 } : {});
+	const context = new AudioContext(measureBoundary ? { sampleRate: 48e3 } : {});
 	const createDelay = context.createDelay.bind(context);
 	let delay;
 	context.createDelay = (maximum) => delay = createDelay(maximum);
-	const buffer = context.createBuffer(1, Math.round(context.sampleRate * (lateAlignment ? 10.233 : 12)), context.sampleRate);
-	const samples = heldReload || lateAlignment ? new Float32Array(context.sampleRate * nativeDuration) : buffer.getChannelData(0);
+	const buffer = context.createBuffer(1, Math.round(context.sampleRate * (shortPrefix ? 8.853 : delayedOpening ? 12.633 : lateAlignment ? 10.233 : 12)), context.sampleRate);
+	const samples = heldReload || measureBoundary ? new Float32Array(context.sampleRate * nativeDuration) : buffer.getChannelData(0);
 	let seed = 23;
 	const nextBytes = new ArrayBuffer(44 + samples.length * 2), view = new DataView(nextBytes);
 	const word = (at, value) => [...value].forEach((character, index) => view.setUint8(at + index, character.charCodeAt(0)));
@@ -73,11 +76,18 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 		const time = index / context.sampleRate;
 		let noise = (seed / 4294967295 - .5) * 12e3 * level;
 		if (lateAlignment && time >= 4 && time < 9.14) noise = 5e3 * Math.sin(2 * Math.PI * 250 * time);
+		if (shortPrefix && (time < .92 || time >= 5.2 && time < 8.23)) noise = 5e3 * Math.sin(2 * Math.PI * 250 * time);
+		// Short identifiable bursts separated by ambiguous audio. Both the
+		// prefix and the delayed native source play the exact same samples.
+		if (time < 7.55 && time % .85 >= .2) {
+			if (variation === "sparse opening") noise = 5e3 * Math.sin(2 * Math.PI * 250 * time);
+			if (variation === "quiet opening") noise = 0;
+		}
 		const value = Math.round(pauseMs == null ? noise : noise * .4 + (samples[index - 1] ?? 0) * 32768 * .6);
 		samples[index] = value / 32768;
 		view.setInt16(44 + index * 2, value, true);
 	}
-	if (heldReload || lateAlignment) buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
+	if (heldReload || measureBoundary) buffer.copyToChannel(samples.subarray(0, buffer.length), 0);
 	context.decodeAudioData = async () => buffer;
 	window.fetch = async (input) => {
 		const from = Number(new URL(String(input)).searchParams.get("range").split("-")[0]);
@@ -102,7 +112,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const urls = [URL.createObjectURL(new Blob([wav(2)], { type: "audio/wav" })), URL.createObjectURL(new Blob([nextBytes], { type: "audio/wav" }))];
 	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const until = async (check, label) => {
-		const deadline = Date.now() + 12e3;
+		const deadline = Date.now() + (delayedOpening ? 16e3 : 12e3);
 		while (!check() && Date.now() < deadline) await wait(15);
 		if (!check()) throw Error(label + ": " + JSON.stringify(controller.status()));
 	};
@@ -556,7 +566,9 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	let resumeTimer;
 	let loadingStarted;
 	try {
-		const boundaryOutput = lateAlignment ? await recordOutput() : undefined;
+		const boundaryOutput = measureBoundary ? await recordOutput() : undefined;
+		const seeks = [];
+		if (shortPrefix) video.addEventListener("seeking", () => seeks.push(video.currentTime));
 		const loadingOutput = !explicitPause && pauseMs == null && variation == null ? await recordOutput() : undefined;
 		video.src = urls[0];
 		await video.play();
@@ -573,7 +585,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			};
 		});
 		await until(() => loadingStarted != null, "No native source replacement");
-		const nativeStartAt = loadingStarted.wallTime + 1200;
+		const nativeStartAt = loadingStarted.wallTime + (shortPrefix ? 2320 : delayedOpening ? 6250 : 1200);
 		// Discard the preceding track's samples from the analyser window.
 		const freshBridgeAudioAt = context.currentTime + analyserWindow;
 		let bridgeEnergy = 0;
@@ -608,14 +620,20 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 		let continuity;
 		if (boundaryOutput) {
 			const start = loadingStarted.audioTime;
-			await until(() => context.currentTime >= start + 11.5, "No boundary PCM");
-			const pcm = await boundaryOutput.read(start + 9.25);
-			const first = matchWaveform(samples, pcm.slice(0, 512), 9.25, context.sampleRate);
-			const last = matchWaveform(samples, pcm.slice(-512), 11, context.sampleRate);
+			// Include both the earliest possible handoff after the sparse intro
+			// and the end of the decoded prefix.
+			const from = shortPrefix ? 3.6 : delayedOpening ? 7.75 : 9.25;
+			const to = shortPrefix ? 10.3 : delayedOpening ? 14.45 : 11.5;
+			await until(() => context.currentTime >= start + to, "No boundary PCM");
+			const pcm = await boundaryOutput.read(start + from);
+			const first = matchWaveform(samples, pcm.slice(0, 512), from, context.sampleRate);
+			const last = matchWaveform(samples, pcm.slice(-512), delayedOpening || shortPrefix ? video.currentTime : 11, context.sampleRate);
 			if (!first || !last) throw Error("Missing PCM on either side of the prefix end");
 			let silentFrames = 0;
 			for (let i = 0; i + 128 <= pcm.length; i += 128) if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
 			continuity = {
+				seeks,
+				lastSeconds: last.at / context.sampleRate,
 				silentFrames,
 				extraFrames: pcm.length - 512 - (last.at - first.at),
 				status: controller.status()
@@ -630,7 +648,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			model.state = 2;
 			await until(() => !controller.status().active, "Player pause ignored");
 		} else if (!logicalPause) {
-			await until(() => !controller.status().active && (lateAlignment || controller.status().successes === 1 || pauseMs != null && controller.status().reason === "native handoff interrupted"), "Native output did not take over");
+			await until(() => !controller.status().active && (measureBoundary || controller.status().successes === 1 || pauseMs != null && controller.status().reason === "native handoff interrupted"), "Native output did not take over");
 			// Make sure the analyser is measuring native output after the handoff.
 			const freshNativeAudioAt = context.currentTime + analyserWindow;
 			await until(() => !video.paused && !video.seeking && video.readyState >= 3 && context.currentTime >= freshNativeAudioAt && (nativeEnergyAfter = energy()) > 1e-5, "No audible native output after handoff");
