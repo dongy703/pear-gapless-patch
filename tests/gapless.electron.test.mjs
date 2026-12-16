@@ -108,10 +108,13 @@ async function prepareController() {
 			getDuration: () => 200,
 			preloadVideoByPlayerVars: () => fetch("https://r1.test.googlevideo.com/videoplayback?range=0-8191&itag=251")
 		});
+		const nextRow = { get videoId() {
+			return model.next;
+		} };
 		Object.assign(queue, { queue: { getItems: () => [{ playlistPanelVideoRenderer: {
 			videoId: model.id,
 			selected: true
-		} }, { playlistPanelVideoRenderer: { videoId: model.next } }] } });
+		} }, { playlistPanelVideoRenderer: nextRow }] } });
 		// A real local audio media element; unsupported preload data deliberately
 		// exercises the safe native-playback fallback, not a mocked audio clock.
 		const rate = 8e3, frames = rate * 2, bytes = new ArrayBuffer(44 + frames * 2), view = new DataView(bytes);
@@ -141,10 +144,12 @@ async function prepareController() {
 		source.connect(context.destination);
 		const network = {
 			response: new Response(new Uint8Array([1, 2]), { headers: { "content-type": "audio/webm" } }),
-			requests: 0
+			requests: 0,
+			continuation: undefined
 		};
-		const rawFetch = async () => {
+		const rawFetch = async (input) => {
 			network.requests++;
+			if (network.continuation && String(input).includes("range=5000-")) return network.continuation.clone();
 			return network.response.clone();
 		};
 		window.fetch = rawFetch;
@@ -209,6 +214,7 @@ test("SABR assembles only consecutive matching audio while a decode is pending",
 		context.decodeAudioData = async (buffer) => {
 			decodes.push(buffer.byteLength);
 			await new Promise((resolve) => setTimeout(resolve, 50));
+			if (decodes.length === 2) Object.assign(window, { secondDecoded: true });
 			return context.createBuffer(1, context.sampleRate * 10, context.sampleRate);
 		};
 		const part = (start, size, track = "next", itag = 251) => {
@@ -223,7 +229,18 @@ test("SABR assembles only consecutive matching audio while a decode is pending",
 		};
 		// Reproduce the observed byte offsets with synthetic content. Invalid
 		// ranges must not fill a gap or replace bytes from another track/format.
-		const body = concat(part(0, 579), part(579, 100, "other"), part(579, 200, "next", 250), part(580, 300), part(578, 400), part(579, 168055), part(168634, 173108), part(341742, 19e3));
+		const body = concat(
+			part(0, 579),
+			part(579, 100, "other"),
+			part(579, 200, "next", 250),
+			part(580, 300),
+			part(578, 400),
+			// Would become reachable after the two valid ranges if cached early.
+			part(341742, 500),
+			part(579, 168055),
+			part(168634, 173108),
+			part(341742, 19e3)
+		);
 		network.response = new Response(body, { headers: { "content-type": "application/vnd.yt-ump" } });
 		const request = new Request("https://r1.test.googlevideo.com/videoplayback?sabr=1", {
 			method: "POST",
@@ -246,10 +263,127 @@ test("SABR assembles only consecutive matching audio while a decode is pending",
 		intact: true,
 		copied: false
 	});
-	await expect.poll(() => page.evaluate("window.decodes")).toEqual([168634, 341742]);
+	await expect.poll(() => page.evaluate("window.secondDecoded")).toBe(true);
+	expect(await page.evaluate("window.decodes")).toEqual([168634, 341742]);
 	expect(await page.evaluate("harness.network.requests")).toBe(2);
 	await page.evaluate("harness.controller.stop()");
 });
+for (const scenario of [
+	"batch",
+	"cluster retry",
+	"SABR then range",
+	"range then SABR",
+	"mutated row",
+	"replaced queue",
+	"mutated row at end",
+	"replaced queue at end"
+]) {
+	test(`SABR prefix integrity: ${scenario}`, async () => {
+		await prepareController();
+		await expect.poll(() => page.evaluate("harness.network.requests")).toBe(1);
+		await page.evaluate(async ({ url, scenario }) => {
+			const { concat, frame, mediaHeader } = await import(url);
+			const { context, network, model, video } = window.harness;
+			const decodes = [];
+			Object.assign(window, { decodes });
+			context.decodeAudioData = async (buffer) => {
+				const length = buffer.byteLength;
+				// Leave the decoder busy while the parser receives the rest of the batch.
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				decodes.push(length);
+				if (scenario === "cluster retry" && length === 24e3) throw Error("Incomplete cluster");
+				const seconds = scenario === "batch" ? length / 8e3 : length === 6500 ? 6.5 : 10;
+				return context.createBuffer(1, context.sampleRate * seconds, context.sampleRate);
+			};
+			const part = (start, end, itag = 251, id = "next") => {
+				const bytes = new Uint8Array(end - start);
+				if (!start) bytes.set([
+					26,
+					69,
+					223,
+					163
+				]);
+				if (scenario === "cluster retry" && start === 579) bytes.set([
+					31,
+					67,
+					182,
+					117
+				], 6500 - start);
+				return concat(mediaHeader(id, start, itag), frame(21, [1, ...bytes]), frame(22, [1]));
+			};
+			const response = (body) => new Response(body, { headers: { "content-type": "application/vnd.yt-ump" } });
+			const send = async (body, query = "sabr=1") => {
+				network.response = response(body);
+				const reply = await fetch("https://r1.test.googlevideo.com/videoplayback?" + query);
+				await reply.arrayBuffer();
+			};
+			const head = part(0, 579);
+			const range = "range=0-4999&itag=251&clen=12000";
+			if (scenario === "batch") {
+				await send(concat(head, part(579, 4e4), part(4e4, 12e4), part(12e4, 24e4)));
+			} else if (scenario === "cluster retry") {
+				await send(concat(head, part(579, 12e3), part(12e3, 24e3)));
+			} else if (scenario === "SABR then range") {
+				network.continuation = response(part(5e3, 12e3));
+				await send(head);
+				await send(part(0, 5e3), range);
+			} else if (scenario === "range then SABR") {
+				network.continuation = new Response(null, { status: 503 });
+				await send(part(0, 5e3), range);
+			} else {
+				await send(concat(head, part(579, 12e3)));
+				model.position = 140;
+			}
+			Object.assign(window, { async finish() {
+				if (scenario === "range then SABR") {
+					await send(concat(part(0, 579, 250), part(579, 16e3, 250)));
+					return;
+				}
+				if (scenario.startsWith("mutated")) model.next = "changed";
+				else Object.assign(document.querySelector("#queue"), { queue: { getItems: () => [{ playlistPanelVideoRenderer: {
+					videoId: "first",
+					selected: true
+				} }, { playlistPanelVideoRenderer: { videoId: "changed" } }] } });
+				if (scenario.endsWith("at end")) video.dispatchEvent(new Event("ended"));
+				else await send(part(12e3, 16e3, 251, "changed"));
+			} });
+		}, {
+			url: modules["gapless-ump"],
+			scenario
+		});
+		const read = () => page.evaluate("({decodes:window.decodes,status:harness.controller.status(),requests:harness.network.requests})");
+		if (scenario === "batch") {
+			await expect.poll(async () => (await read()).decodes).toEqual([
+				4e4,
+				12e4,
+				24e4
+			]);
+			expect((await read()).status.seconds).toBe(15);
+		} else if (scenario === "cluster retry") {
+			await expect.poll(async () => (await read()).decodes).toEqual([
+				12e3,
+				24e3,
+				6500
+			]);
+			expect((await read()).status.seconds).toBe(10);
+		} else if (scenario.endsWith("range") || scenario.endsWith("SABR")) {
+			if (scenario === "range then SABR") {
+				await expect.poll(async () => (await read()).requests).toBe(3);
+				await page.evaluate("window.finish()");
+			}
+			await expect.poll(async () => (await read()).status.event).toBe("ready");
+			const result = await read();
+			expect(result.decodes).toEqual([scenario === "SABR then range" ? 12e3 : 16e3]);
+			expect(result.requests).toBe(4);
+		} else {
+			await expect.poll(async () => (await read()).status.event).toBe("ready");
+			await page.evaluate("window.finish()");
+			await expect.poll(async () => (await read()).status.reason, { timeout: 1500 }).toBe("next item changed");
+			expect((await read()).decodes).toEqual([12e3]);
+		}
+		await page.evaluate("harness.controller.stop()");
+	});
+}
 test("real Opus prefixes bridge consecutive natural media ends through the original audio context", async () => {
 	await checkConsecutiveTransitions(26);
 });

@@ -135,7 +135,8 @@ function watchMediaProperty(video, property, onWrite) {
 		}
 	};
 }
-function successor(queue, currentId) {
+function successor(currentId) {
+	const queue = document.querySelector("#queue")?.queue;
 	const rows = (queue?.getItems() ?? []).map((row) => row.playlistPanelVideoRenderer ?? row.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer);
 	const index = rows.findIndex((row) => row?.selected && row.videoId === currentId);
 	return index < 0 ? undefined : rows[index + 1];
@@ -752,8 +753,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		if (!nativeGraphs.has(video)) return;
 		if (!canPrepare(p.getDuration?.(), position, preloadWindow + 2)) return;
 		if (playerPaused(p, video)) return;
-		const queue = document.querySelector("#queue")?.queue;
-		const next = successor(queue, info.video_id);
+		const next = successor(info.video_id);
 		if (!next?.videoId || next.videoId === info.video_id || next.videoId === attemptedNext) return;
 		attemptedNext = next.videoId;
 		state.active = true;
@@ -761,12 +761,15 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		state.attempts++;
 		state.last = { event: "armed" };
 		try {
+			// The player can reuse a row and mutate its videoId in place.
 			arm({
 				p,
-				queue,
 				video,
 				currentId: info.video_id,
-				next
+				next: {
+					videoId: next.videoId,
+					navigationEndpoint: next.navigationEndpoint
+				}
 			});
 		} catch {
 			state.active = false;
@@ -778,7 +781,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 	}, 350);
 	function arm(selected) {
-		const { p, queue, video, currentId, next } = selected;
+		const { p, video, currentId, next } = selected;
 		const t0 = performance.now();
 		const time = () => Math.round(performance.now() - t0);
 		const audio = new Set([
@@ -791,7 +794,10 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		let adSeen = false, preloadAd = false;
 		let continuationStarted = false, nextQueueCheck = 0;
 		let continuationController;
-		let first;
+		// Keep the two transports' WebM headers and ranges separate. Only
+		// decoded clips for the selected successor compete for playback.
+		const sabrPrefix = createPrefix(true);
+		const rangePrefix = createPrefix(false);
 		let clip, source, gain;
 		let totalBytes;
 		let completeClip = false;
@@ -801,8 +807,6 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		let nativeConfirmed = false;
 		let sourceEvidence;
 		let openingAnchor;
-		let decodedBytes = 0, decoding = false, retriedDecode = false;
-		const parts = new Map();
 		let seekAt;
 		let pendingSeek;
 		let nativeSeek;
@@ -862,101 +866,117 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				console.info("[gapless-playback]", event, data ?? "");
 			}
 		}
-		async function retain(header, sabr = false) {
-			if (!header.chunks.length || !audio.has(header.itag) || terminal || source || ended != null || !Number.isSafeInteger(header.byteStart) || header.byteStart + header.size > maxPrefixBytes || first && (first.itag !== header.itag || first.sabrEnd != null !== sabr) || sabr && header.byteStart !== (first?.sabrEnd ?? 0)) return;
-			const bytes = new Uint8Array(header.size);
-			let offset = 0;
-			for (const chunk of header.chunks) {
-				bytes.set(chunk, offset);
-				offset += chunk.length;
+		function acceptClip(result, complete) {
+			if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 && result.duration > (clip?.duration ?? 0)) {
+				clip = result;
+				completeClip = complete;
+				add("ready", { seconds: result.duration });
 			}
-			if (header.byteStart === 0) {
-				if (bytes[0] !== 26 || bytes[1] !== 69 || bytes[2] !== 223 || bytes[3] !== 163) return;
-				first ??= {
-					bytes,
-					itag: header.itag,
-					sabrEnd: sabr ? bytes.length : undefined
-				};
-				return;
-			}
-			if (!first || header.byteStart < first.bytes.length) return;
-			if (parts.size >= 64) return;
-			if (sabr) first.sabrEnd = header.byteStart + bytes.length;
-			parts.set(header.byteStart, bytes);
-			await decodeContiguous();
 		}
-		async function decodeContiguous() {
-			if (decoding || !first || terminal || ended != null) return;
-			const chunks = [first.bytes];
-			let length = first.bytes.length;
-			while (parts.has(length) && parts.get(length).length > 0) {
-				const chunk = parts.get(length);
-				chunks.push(chunk);
-				length += chunk.length;
-			}
-			if (chunks.length < 2 || length <= decodedBytes || length > maxPrefixBytes) return;
-			decodedBytes = length;
-			decoding = true;
-			const joined = new Uint8Array(length);
-			let pos = 0;
-			for (const chunk of chunks) {
-				joined.set(chunk, pos);
-				pos += chunk.length;
-			}
-			try {
-				const result = await ctx.decodeAudioData(joined.buffer);
-				if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 && result.duration > (clip?.duration ?? 0)) {
-					clip = result;
-					completeClip = length === totalBytes;
-					add("ready", { seconds: result.duration });
+		function createPrefix(sabr) {
+			let first;
+			let sabrEnd = 0, decodedBytes = 0, decoding = false, retriedDecode = false;
+			const parts = new Map();
+			function retain(header) {
+				if (!header.chunks.length || !audio.has(header.itag) || terminal || source || ended != null || !Number.isSafeInteger(header.byteStart) || header.byteStart + header.size > maxPrefixBytes || first && first.itag !== header.itag || sabr && header.byteStart !== sabrEnd) return;
+				const bytes = new Uint8Array(header.size);
+				let offset = 0;
+				for (const chunk of header.chunks) {
+					bytes.set(chunk, offset);
+					offset += chunk.length;
 				}
-			} catch {
-				// A byte range can end inside a Cluster. Retry at the last Cluster boundary.
-				if (!retriedDecode) {
-					retriedDecode = true;
-					const complete = new Uint8Array(length);
-					let offset = 0;
-					for (const chunk of chunks) {
-						complete.set(chunk, offset);
-						offset += chunk.length;
-					}
-					let cut = 0;
-					for (let i = complete.length - 5; i >= first.bytes.length; i--) {
-						if (complete[i] === 31 && complete[i + 1] === 67 && complete[i + 2] === 182 && complete[i + 3] === 117) {
-							cut = i;
-							break;
+				if (header.byteStart === 0) {
+					if (bytes[0] !== 26 || bytes[1] !== 69 || bytes[2] !== 223 || bytes[3] !== 163) return;
+					if (first) return;
+					first = {
+						bytes,
+						itag: header.itag
+					};
+					if (sabr) sabrEnd = bytes.length;
+					return true;
+				}
+				if (!first || header.byteStart < first.bytes.length) return;
+				if (parts.size >= 64) return;
+				if (sabr) sabrEnd = header.byteStart + bytes.length;
+				parts.set(header.byteStart, bytes);
+				decodeContiguous().catch(() => {});
+				return true;
+			}
+			async function decodeContiguous() {
+				if (decoding || !first || terminal || ended != null) return;
+				const chunks = [first.bytes];
+				let length = first.bytes.length;
+				while (parts.has(length) && parts.get(length).length > 0) {
+					const chunk = parts.get(length);
+					chunks.push(chunk);
+					length += chunk.length;
+					// Keep every SABR boundary: the whole batch can exceed 27 seconds
+					// even when an intermediate prefix is usable.
+					if (sabr && length > decodedBytes) break;
+				}
+				if (chunks.length < 2 || length <= decodedBytes || length > maxPrefixBytes) return;
+				decodedBytes = length;
+				decoding = true;
+				const joined = new Uint8Array(length);
+				let pos = 0;
+				for (const chunk of chunks) {
+					joined.set(chunk, pos);
+					pos += chunk.length;
+				}
+				try {
+					const result = await ctx.decodeAudioData(joined.buffer);
+					acceptClip(result, !sabr && length === totalBytes);
+				} catch {
+					// A byte range can end inside a Cluster. Retry at the last Cluster boundary.
+					if (!retriedDecode && !terminal && ended == null) {
+						retriedDecode = true;
+						const complete = new Uint8Array(length);
+						let offset = 0;
+						for (const chunk of chunks) {
+							complete.set(chunk, offset);
+							offset += chunk.length;
+						}
+						let cut = 0;
+						for (let i = complete.length - 5; i >= first.bytes.length; i--) {
+							if (complete[i] === 31 && complete[i + 1] === 67 && complete[i + 2] === 182 && complete[i + 3] === 117) {
+								cut = i;
+								break;
+							}
+						}
+						if (cut) {
+							try {
+								const result = await ctx.decodeAudioData(complete.slice(0, cut).buffer);
+								acceptClip(result, false);
+							} catch {}
 						}
 					}
-					if (cut) {
-						try {
-							const result = await ctx.decodeAudioData(complete.slice(0, cut).buffer);
-							if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27) {
-								clip = result;
-								completeClip = false;
-								add("ready", { seconds: result.duration });
-							}
-						} catch {}
-					}
+				} finally {
+					decoding = false;
+					if (parts.has(length)) decodeContiguous().catch(() => {});
 				}
-			} finally {
-				decoding = false;
-				if (parts.has(length)) decodeContiguous().catch(() => {});
 			}
+			return {
+				retain,
+				clear() {
+					first = undefined;
+					parts.clear();
+				}
+			};
 		}
 		async function requestContinuation(request, header) {
-			if (!request || !first || first.sabrEnd != null || continuationStarted || terminal || source || preloadAd) return;
+			if (!request || continuationStarted || terminal || source || preloadAd || clip && clip.duration >= 7) return;
 			const url = new URL(request.url);
 			const range = /^0-(\d+)$/.exec(url.searchParams.get("range") ?? "");
-			const from = first.bytes.length;
-			if (!range || Number(range[1]) + 1 !== from || url.searchParams.get("itag") !== String(first.itag) || header.size !== from || header.byteStart !== 0 || from < 4096 || from > 14e4) return;
+			const from = header.size;
+			if (!range || Number(range[1]) + 1 !== from || url.searchParams.get("itag") !== String(header.itag) || header.byteStart !== 0 || from < 4096 || from > 14e4) return;
 			const total = Number(url.searchParams.get("clen"));
 			const upperBound = Number.isSafeInteger(total) && total > 0 ? total - 1 : maxPrefixBytes - 1;
 			const to = Math.min(upperBound, maxPrefixBytes - 1, from + Math.max(76e3, Math.round(from * 2.1)) - 1);
-			if (to < from) return;
+			if (to < from || !rangePrefix.retain(header)) return;
 			if (Number.isSafeInteger(total) && to + 1 === total) totalBytes = total;
 			continuationStarted = true;
 			const body = await request.body;
-			if (terminal || ended != null || request.init?.method === "POST" && !body) return;
+			if (terminal || ended != null || clip && clip.duration >= 7 || request.init?.method === "POST" && !body) return;
 			url.searchParams.set("range", from + "-" + to);
 			const rn = url.searchParams.get("rn");
 			if (rn != null && /^\d+$/.test(rn)) url.searchParams.set("rn", String(Number(rn) + 1));
@@ -967,6 +987,10 @@ export function createGaplessPlayback(isBlocked = () => false) {
 					...body ? { body } : {},
 					signal: continuationController.signal
 				});
+				if (terminal || ended != null) {
+					response.body?.cancel().catch(() => {});
+					return;
+				}
 				add("extension-response", { status: response.status });
 				if (response.ok) await observeFetch(response, "cdn", {
 					continuation: true,
@@ -981,15 +1005,13 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				// SABR supplies the WebM header and media as separate UMP ranges.
 				// Only consume consecutive bytes from the player's own responses.
 				if (sabr) {
-					retain(header, true).catch(() => {});
+					sabrPrefix.retain(header);
 					return;
 				}
-				const continuation = request && "continuation" in request ? request : undefined;
-				if (continuation ? header.byteStart >= continuation.from && header.byteStart + header.size <= continuation.to + 1 : header.byteStart === 0) {
-					accepted?.(header);
-					retain(header).then(() => {
-						if (!continuation) requestContinuation(request, header).catch(() => {});
-					}).catch(() => {});
+				if (request && "continuation" in request) {
+					if (header.byteStart >= request.from && header.byteStart + header.size <= request.to + 1 && rangePrefix.retain(header)) accepted?.(header);
+				} else if (header.byteStart === 0) {
+					requestContinuation(request, header).catch(() => {});
 				}
 			});
 			return (chunk) => consume.feed(chunk);
@@ -1037,7 +1059,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			if (terminal) return rawFetch.call(window, input, init);
 			const kind = route(input);
 			let request;
-			const observing = (kind === "cdn" || kind === "sabr") && !continuationStarted && preload != null && label(p.getVideoData?.()?.video_id) === "current";
+			const observing = (kind === "cdn" && !continuationStarted || kind === "sabr") && preload != null && label(p.getVideoData?.()?.video_id) === "current";
 			if (observing && kind === "cdn") {
 				const req = input instanceof Request ? input : null;
 				const body = init?.body;
@@ -1447,7 +1469,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			mutedSink = undefined;
 		}
 		function startBridge(event) {
-			const queuedId = successor(queue, currentId)?.videoId;
+			const queuedId = successor(currentId)?.videoId;
 			if (source || terminal) return;
 			if (playerPaused(p, video)) {
 				// The player can pause before the media element reports it. Mute the
@@ -1860,9 +1882,9 @@ export function createGaplessPlayback(isBlocked = () => false) {
 				bridgeGate?.disconnect();
 			} catch {}
 			// Pear owns this AudioContext; never close it during patch cleanup.
-			first = undefined;
+			sabrPrefix.clear();
+			rangePrefix.clear();
 			clip = undefined;
-			parts.clear();
 			if (window.fetch === fetchWrapper) window.fetch = rawFetch;
 			if (XMLHttpRequest.prototype.open === openWrapper) XMLHttpRequest.prototype.open = rawOpen;
 			for (const [xhr, listener] of xhrListeners) xhr.removeEventListener("loadend", listener);
@@ -1903,7 +1925,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			}
 			if (!ended && track === "current" && time() >= nextQueueCheck) {
 				nextQueueCheck = time() + 200;
-				const actualNext = successor(queue, currentId)?.videoId;
+				const actualNext = successor(currentId)?.videoId;
 				if (actualNext !== next.videoId) {
 					stop("next item changed");
 					return;
