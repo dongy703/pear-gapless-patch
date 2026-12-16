@@ -271,6 +271,9 @@ test("SABR assembles only consecutive matching audio while a decode is pending",
 for (const scenario of [
 	"batch",
 	"cluster retry",
+	"successive clusters",
+	"tie with complete first",
+	"tie with complete last",
 	"SABR then range",
 	"range then SABR",
 	"mutated row",
@@ -286,14 +289,33 @@ for (const scenario of [
 			const { context, network, model, video } = window.harness;
 			const decodes = [];
 			Object.assign(window, { decodes });
+			let full;
+			const release = new Promise((resolve) => Object.assign(window, { releaseDecode: resolve }));
+			if (scenario.startsWith("tie")) {
+				const create = context.createBufferSource.bind(context);
+				let source;
+				context.createBufferSource = () => source = create();
+				Object.assign(window, { usesCompleteClip: () => {
+					video.dispatchEvent(new Event("ended"));
+					return !!full && source?.buffer === full;
+				} });
+			}
 			context.decodeAudioData = async (buffer) => {
 				const length = buffer.byteLength;
+				if (scenario === "tie with complete last" && length === 12e3 || scenario === "tie with complete first" && length === 11e3) await release;
 				// Leave the decoder busy while the parser receives the rest of the batch.
 				await new Promise((resolve) => setTimeout(resolve, 20));
 				decodes.push(length);
 				if (scenario === "cluster retry" && length === 24e3) throw Error("Incomplete cluster");
-				const seconds = scenario === "batch" ? length / 8e3 : length === 6500 ? 6.5 : 10;
-				return context.createBuffer(1, context.sampleRate * seconds, context.sampleRate);
+				if (scenario === "successive clusters" && [
+					12e4,
+					22e4,
+					225e3
+				].includes(length)) throw Error("Incomplete cluster");
+				const seconds = scenario === "successive clusters" ? length / 1e4 : scenario === "batch" ? length / 8e3 : length === 6500 ? 6.5 : 10;
+				const decoded = context.createBuffer(1, context.sampleRate * seconds, context.sampleRate);
+				if (length === 12e3) full = decoded;
+				return decoded;
 			};
 			const part = (start, end, itag = 251, id = "next") => {
 				const bytes = new Uint8Array(end - start);
@@ -309,6 +331,14 @@ for (const scenario of [
 					182,
 					117
 				], 6500 - start);
+				if (scenario === "successive clusters") {
+					for (const marker of [6e4, 2e5]) if (marker >= start && marker < end) bytes.set([
+						31,
+						67,
+						182,
+						117
+					], marker - start);
+				}
 				return concat(mediaHeader(id, start, itag), frame(21, [1, ...bytes]), frame(22, [1]));
 			};
 			const response = (body) => new Response(body, { headers: { "content-type": "application/vnd.yt-ump" } });
@@ -323,6 +353,12 @@ for (const scenario of [
 				await send(concat(head, part(579, 4e4), part(4e4, 12e4), part(12e4, 24e4)));
 			} else if (scenario === "cluster retry") {
 				await send(concat(head, part(579, 12e3), part(12e3, 24e3)));
+			} else if (scenario === "successive clusters") {
+				await send(concat(head, part(579, 4e4), part(4e4, 12e4), part(12e4, 22e4), part(22e4, 225e3)));
+			} else if (scenario.startsWith("tie")) {
+				network.continuation = response(part(5e3, 12e3));
+				await send(part(0, 5e3), range);
+				await send(concat(head, part(579, 11e3)));
 			} else if (scenario === "SABR then range") {
 				network.continuation = response(part(5e3, 12e3));
 				await send(head);
@@ -366,6 +402,21 @@ for (const scenario of [
 				6500
 			]);
 			expect((await read()).status.seconds).toBe(10);
+		} else if (scenario === "successive clusters") {
+			await expect.poll(async () => (await read()).decodes).toEqual([
+				4e4,
+				12e4,
+				6e4,
+				22e4,
+				2e5,
+				225e3
+			]);
+			expect((await read()).status.seconds).toBe(20);
+		} else if (scenario.startsWith("tie")) {
+			await expect.poll(async () => (await read()).status.event).toBe("ready");
+			await page.evaluate("window.releaseDecode()");
+			await expect.poll(async () => (await read()).decodes).toEqual(scenario === "tie with complete first" ? [12e3, 11e3] : [11e3, 12e3]);
+			expect(await page.evaluate("window.usesCompleteClip()")).toBe(true);
 		} else if (scenario.endsWith("range") || scenario.endsWith("SABR")) {
 			if (scenario === "range then SABR") {
 				await expect.poll(async () => (await read()).requests).toBe(3);

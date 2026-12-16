@@ -867,7 +867,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 			}
 		}
 		function acceptClip(result, complete) {
-			if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 && result.duration > (clip?.duration ?? 0)) {
+			if (!terminal && ended == null && result.duration >= 6 && result.duration <= 27 && (result.duration > (clip?.duration ?? 0) || complete && !completeClip && result.duration === clip?.duration)) {
 				clip = result;
 				completeClip = complete;
 				add("ready", { seconds: result.duration });
@@ -875,7 +875,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 		}
 		function createPrefix(sabr) {
 			let first;
-			let sabrEnd = 0, decodedBytes = 0, decoding = false, retriedDecode = false;
+			let sabrEnd = 0, decodedBytes = 0, decoding = false, lastRetriedCut = 0;
 			const parts = new Map();
 			function retain(header) {
 				if (!header.chunks.length || !audio.has(header.itag) || terminal || source || ended != null || !Number.isSafeInteger(header.byteStart) || header.byteStart + header.size > maxPrefixBytes || first && first.itag !== header.itag || sabr && header.byteStart !== sabrEnd) return;
@@ -928,8 +928,7 @@ export function createGaplessPlayback(isBlocked = () => false) {
 					acceptClip(result, !sabr && length === totalBytes);
 				} catch {
 					// A byte range can end inside a Cluster. Retry at the last Cluster boundary.
-					if (!retriedDecode && !terminal && ended == null) {
-						retriedDecode = true;
+					if (!terminal && ended == null) {
 						const complete = new Uint8Array(length);
 						let offset = 0;
 						for (const chunk of chunks) {
@@ -937,13 +936,17 @@ export function createGaplessPlayback(isBlocked = () => false) {
 							offset += chunk.length;
 						}
 						let cut = 0;
-						for (let i = complete.length - 5; i >= first.bytes.length; i--) {
+						// A later boundary can recover a longer clip. Never retry the
+						// same truncated bytes twice, even if more of that Cluster arrives.
+						const minimum = Math.max(first.bytes.length, lastRetriedCut + 1);
+						for (let i = complete.length - 5; i >= minimum; i--) {
 							if (complete[i] === 31 && complete[i + 1] === 67 && complete[i + 2] === 182 && complete[i + 3] === 117) {
 								cut = i;
 								break;
 							}
 						}
 						if (cut) {
+							lastRetriedCut = cut;
 							try {
 								const result = await ctx.decodeAudioData(complete.slice(0, cut).buffer);
 								acceptClip(result, false);
