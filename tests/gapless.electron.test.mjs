@@ -139,7 +139,14 @@ async function prepareController() {
 			mediaElement: video
 		} }));
 		source.connect(context.destination);
-		const rawFetch = async () => new Response(new Uint8Array([1, 2]), { headers: { "content-type": "audio/webm" } });
+		const network = {
+			response: new Response(new Uint8Array([1, 2]), { headers: { "content-type": "audio/webm" } }),
+			requests: 0
+		};
+		const rawFetch = async () => {
+			network.requests++;
+			return network.response.clone();
+		};
 		window.fetch = rawFetch;
 		const nativeOpen = XMLHttpRequest.prototype.open;
 		await video.play();
@@ -150,7 +157,8 @@ async function prepareController() {
 			context,
 			video,
 			rawFetch,
-			nativeOpen
+			nativeOpen,
+			network
 		} });
 	}, modules.controller);
 	await expect.poll(() => page.evaluate("harness.controller.status().active")).toBe(true);
@@ -191,20 +199,75 @@ for (const action of [
 		await page.evaluate("harness.controller.stop()");
 	});
 }
+test("SABR assembles only consecutive matching audio while a decode is pending", async () => {
+	await prepareController();
+	await expect.poll(() => page.evaluate("harness.network.requests")).toBe(1);
+	const result = await page.evaluate(async (url) => {
+		const { concat, frame, mediaHeader } = await import(url);
+		const { context, network } = window.harness;
+		const decodes = [];
+		context.decodeAudioData = async (buffer) => {
+			decodes.push(buffer.byteLength);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return context.createBuffer(1, context.sampleRate * 10, context.sampleRate);
+		};
+		const part = (start, size, track = "next", itag = 251) => {
+			const bytes = new Uint8Array(size);
+			if (!start) bytes.set([
+				26,
+				69,
+				223,
+				163
+			]);
+			return concat(mediaHeader(track, start, itag), frame(21, [1, ...bytes]), frame(22, [1]));
+		};
+		// Reproduce the observed byte offsets with synthetic content. Invalid
+		// ranges must not fill a gap or replace bytes from another track/format.
+		const body = concat(part(0, 579), part(579, 100, "other"), part(579, 200, "next", 250), part(580, 300), part(578, 400), part(579, 168055), part(168634, 173108), part(341742, 19e3));
+		network.response = new Response(body, { headers: { "content-type": "application/vnd.yt-ump" } });
+		const request = new Request("https://r1.test.googlevideo.com/videoplayback?sabr=1", {
+			method: "POST",
+			body: "fixture"
+		});
+		let copied = false;
+		request.clone = () => {
+			copied = true;
+			throw Error("Unexpected SABR request copy");
+		};
+		const response = await fetch(request);
+		const intact = (await response.arrayBuffer()).byteLength === body.length;
+		Object.assign(window, { decodes });
+		return {
+			intact,
+			copied
+		};
+	}, modules["gapless-ump"]);
+	expect(result).toEqual({
+		intact: true,
+		copied: false
+	});
+	await expect.poll(() => page.evaluate("window.decodes")).toEqual([168634, 341742]);
+	expect(await page.evaluate("harness.network.requests")).toBe(2);
+	await page.evaluate("harness.controller.stop()");
+});
 test("real Opus prefixes bridge consecutive natural media ends through the original audio context", async () => {
 	await checkConsecutiveTransitions(26);
 });
 test("real Opus prefixes bridge both sides of a 13-second interlude", async () => {
 	await checkConsecutiveTransitions(13);
 });
-async function checkConsecutiveTransitions(seconds) {
+test("SABR preloads bridge consecutive real Opus tracks without range requests", async () => {
+	await checkConsecutiveTransitions(13, true);
+});
+async function checkConsecutiveTransitions(seconds, sabr = false) {
 	test.setTimeout(9e4);
 	const options = {
 		modules,
-		seconds
+		seconds,
+		sabr
 	};
 	await page.evaluate(async (options) => {
-		const { modules, seconds } = options;
+		const { modules, seconds, sabr } = options;
 		const { opus, wav } = await import(modules["gapless-audio"]);
 		const ump = await import(modules["gapless-ump"]);
 		const { mediaHeader, frame, concat } = ump;
@@ -212,14 +275,22 @@ async function checkConsecutiveTransitions(seconds) {
 		const encoded = await opus(seconds);
 		const boundary = Math.min(5e4, encoded.length - 1);
 		const requests = [];
-		const rawFetch = (input) => {
+		const rawFetch = async (input) => {
 			const url = new URL(input instanceof Request ? input.url : input);
+			if (url.searchParams.get("sabr") === "1") {
+				requests.push("sabr");
+				// Deliver the complete response after a slow transfer.
+				await new Promise((resolve) => setTimeout(resolve, 3695));
+				const track = url.searchParams.get("track");
+				const part = (from, to) => concat(mediaHeader(track, from), frame(21, new Uint8Array([1, ...encoded.slice(from, to)])), frame(22, [1]));
+				return new Response(concat(part(0, 579), part(579, boundary), part(boundary, encoded.length)), { headers: { "content-type": "application/vnd.yt-ump" } });
+			}
 			requests.push(url.searchParams.get("range"));
 			const from = Number(url.searchParams.get("range").split("-")[0]);
 			const to = Number(url.searchParams.get("range").split("-")[1]);
 			const bytes = encoded.slice(from, to + 1);
 			const result = concat(mediaHeader(url.searchParams.get("track"), from), frame(21, new Uint8Array([1, ...bytes])), frame(22, [1]));
-			return Promise.resolve(new Response(result, { headers: { "content-type": "application/vnd.yt-ump" } }));
+			return new Response(result, { headers: { "content-type": "application/vnd.yt-ump" } });
 		};
 		window.fetch = rawFetch;
 		// oxlint-disable-next-line typescript/unbound-method -- Compare identity after cleanup.
@@ -246,7 +317,8 @@ async function checkConsecutiveTransitions(seconds) {
 					remaining: controls.getDuration() - controls.getCurrentTime(),
 					successes: controller.status().successes
 				});
-				return fetch(`https://r1.test.googlevideo.com/videoplayback?range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1&track=${vars.video_id}`);
+				const query = sabr ? "sabr=1" : `range=0-${boundary - 1}&itag=251&clen=${encoded.length}&rn=1`;
+				return fetch(`https://r1.test.googlevideo.com/videoplayback?${query}&track=${vars.video_id}`);
 			}
 		});
 		Object.assign(queue, { queue: { getItems: () => [
@@ -264,7 +336,7 @@ async function checkConsecutiveTransitions(seconds) {
 			mediaElement: video
 		} }));
 		source.connect(context.destination);
-		video.src = URL.createObjectURL(new Blob([wav(4)], { type: "audio/wav" }));
+		video.src = URL.createObjectURL(new Blob([wav(sabr ? 8 : 4)], { type: "audio/wav" }));
 		await video.play();
 		await context.resume();
 		while (controller.status().event !== "ready") {
@@ -299,7 +371,8 @@ async function checkConsecutiveTransitions(seconds) {
     fetchRestored: window.fetch === harness.rawFetch, xhrRestored: XMLHttpRequest.prototype.open === harness.nativeOpen})`);
 	expect(result.status.fallbacks).toBe(0);
 	expect(Math.abs(result.status.differenceMs)).toBeLessThan(1.5);
-	expect(result.requests).toHaveLength(4);
+	if (sabr) expect(result.requests).toEqual(["sabr", "sabr"]);
+	else expect(result.requests).toHaveLength(4);
 	expect(result.playing).toBe(true);
 	expect(result.muted).toBe(false);
 	expect(result.context).toBe("running");
