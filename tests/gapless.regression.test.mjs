@@ -25,15 +25,16 @@ async function setup(order = [
 	"A",
 	"B",
 	"C"
-], audioSampleRate = 48e3, contentLength) {
-	await page.evaluate(async ({ modules, order, audioSampleRate, contentLength }) => {
+], audioSampleRate = 48e3, contentLength, prefixSeconds) {
+	await page.evaluate(async ({ modules, order, audioSampleRate, contentLength, prefixSeconds }) => {
 		const fixture = await import(modules["gapless-regression"]);
-		await fixture.regressionHarness(modules, order, audioSampleRate, contentLength);
+		await fixture.regressionHarness(modules, order, audioSampleRate, contentLength, prefixSeconds);
 	}, {
 		modules,
 		order,
 		audioSampleRate,
-		contentLength
+		contentLength,
+		prefixSeconds
 	});
 }
 for (const timing of ["poll", "at-end"]) test(`live successor cancels a reorder missed by the saved index (${timing})`, async () => {
@@ -1247,6 +1248,91 @@ test("brief inconclusive windows do not erase advancing source evidence", async 
 	});
 	expect(await page.evaluate("harness.model.seeks.length")).toBe(1);
 });
+for (const variation of [
+	"periodic",
+	"missing blocks",
+	"waiting after seek",
+	"mismatch",
+	"user seek",
+	"clock drift"
+]) {
+	test(`exhausted prefix after an alignment seek: ${variation}`, async () => {
+		await setup(undefined, 48e3, undefined, 9.993);
+		await page.evaluate((variation) => {
+			const { model, nodes } = harness;
+			const step = 2048 / 48e3;
+			if (variation === "periodic") harness.repeatPassage(4, 9.993);
+			harness.end();
+			harness.next();
+			// A distinct opening identifies the incoming media. The first seek
+			// moves it ahead while the listener still hears the cached prefix.
+			model.clock = 4.450833 - .55 - 12 * step;
+			model.mediaTime = model.playerTime = 2.957399 - 12 * step;
+			harness.feedIdentity();
+			harness.finishSeek();
+			if (variation === "periodic") {
+				nodes.find((n) => n.kind === "delay").delayTime.value = .2;
+				model.clock += .4;
+				model.mediaTime += .4;
+				model.playerTime += .4;
+				while (model.clock + step < 9.993) {
+					harness.feedMatches(0, 1);
+					model.clock += step;
+					model.mediaTime += step;
+					model.playerTime += step;
+				}
+			}
+			model.mediaTime += 9.993 - model.clock;
+			model.playerTime = model.mediaTime;
+			model.clock = 9.993;
+			nodes.find((n) => n.kind === "buffer").finish();
+			if (variation === "user seek") harness.video.currentTime = 32;
+			else if (variation === "missing blocks" || variation === "clock drift" || variation === "waiting after seek") {
+				if (variation === "missing blocks") harness.video.dispatchEvent(new Event("waiting"));
+				harness.finishSeek();
+				if (variation === "waiting after seek") harness.video.dispatchEvent(new Event("waiting"));
+				model.clock += .863;
+				model.mediaTime += variation === "clock drift" ? .4 : .863;
+				model.playerTime = 10.056;
+			} else harness.finishRecovery(variation === "mismatch");
+		}, variation);
+		await expect.poll(() => page.evaluate(() => harness.controller.status().active)).toBe(false);
+		const state = await page.evaluate(() => harness.snapshot());
+		expect(state.gate).toBe(1);
+		expect(state.seeks[0]).toBeCloseTo(4.830833, 5);
+		expect(state.seeks[1]).toBeCloseTo(9.193, 5);
+		expect(state.status.successes).toBe(0);
+		if (variation === "user seek") {
+			expect(state.mediaTime).toBe(32);
+			expect(state.status.reason).toBe("external seek");
+		} else if (variation === "mismatch" || variation === "clock drift" || variation === "waiting after seek") {
+			expect(state.mediaTime).toBeCloseTo(2.957399, 5);
+			expect(state.status).toMatchObject({
+				reason: "native position unverified",
+				recoveryCheck: variation === "mismatch" ? "mismatch" : "inconclusive",
+				restoreSeconds: expect.closeTo(2.957399, 5)
+			});
+		} else {
+			expect(state.seeks).toHaveLength(2);
+			expect(state.mediaTime).toBeGreaterThanOrEqual(9.993);
+			expect(state.mediaTime).toBeLessThan(10.1);
+			expect(state.status).toMatchObject({
+				reason: "native position fallback",
+				recoveryCheck: "settled",
+				heardSeconds: 9.993,
+				nativeConfirmed: true,
+				seekPending: false,
+				restoreSeconds: null
+			});
+			expect(state.status.events).toContainEqual(expect.objectContaining({
+				event: "fallback-seek",
+				targetSeconds: expect.closeTo(9.193, 5),
+				ambiguousBlocks: variation === "periodic" ? expect.any(Number) : 0
+			}));
+			if (variation === "periodic") expect(state.status.ambiguousBlocks).toBeGreaterThan(10);
+		}
+	});
+}
 for (const wrong of [true, "late mismatch"]) {
 	test(`recovery restores the old position when the destination contradicts the prefix (${wrong})`, async () => {
 		await setup();
