@@ -353,7 +353,7 @@ export async function regressionHarness(modules, order = [
 				model.clock = initialClock + elapsed;
 				const at = (reuseBlock ? initialClock : model.clock) - .2;
 				const probe = block(at);
-				const native = nativeOffset === null ? new Float32Array(probe.length) : block(at + nativeOffset);
+				const native = nativeOffset === null ? new Float32Array(2048) : block(at + nativeOffset);
 				emitBlock(probe, native, playbackTime + elapsed);
 			}
 		},
