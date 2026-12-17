@@ -33,7 +33,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const lateAlignment = variation === "late alignment";
 	const delayedOpening = variation === "delayed opening" || variation === "sparse opening" || variation === "quiet opening";
 	const shortPrefix = variation === "short prefix";
-	const periodic = variation === "periodic exhaustion" || variation === "extended periodic prefix";
+	const periodic = variation === "periodic exhaustion" || variation === "interrupted periodic verification" || variation === "extended periodic prefix";
 	const measureBoundary = lateAlignment || delayedOpening || shortPrefix || periodic;
 	const nativeDuration = seekBeforePlaying || seekDuringLoad ? 173 : heldReload ? 123 : measureBoundary ? 16 : 12;
 	Object.assign(player, {
@@ -51,7 +51,7 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 	const createDelay = context.createDelay.bind(context);
 	let delay;
 	context.createDelay = (maximum) => delay = createDelay(maximum);
-	const buffer = context.createBuffer(1, Math.round(context.sampleRate * (periodic ? variation === "periodic exhaustion" ? 9.993 : 12.633 : shortPrefix ? 8.853 : delayedOpening ? 12.633 : lateAlignment ? 10.233 : 12)), context.sampleRate);
+	const buffer = context.createBuffer(1, Math.round(context.sampleRate * (periodic ? variation === "extended periodic prefix" ? 12.633 : 9.993 : shortPrefix ? 8.853 : delayedOpening ? 12.633 : lateAlignment ? 10.233 : 12)), context.sampleRate);
 	const samples = heldReload || measureBoundary ? new Float32Array(context.sampleRate * nativeDuration) : buffer.getChannelData(0);
 	let seed = 23;
 	const nextBytes = new ArrayBuffer(44 + samples.length * 2), view = new DataView(nextBytes);
@@ -625,6 +625,10 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			// and the end of the decoded prefix.
 			const from = shortPrefix || periodic ? 3.6 : delayedOpening ? 7.75 : 9.25;
 			const to = shortPrefix ? 10.3 : delayedOpening || periodic ? 14.45 : 11.5;
+			if (variation === "interrupted periodic verification") {
+				await until(() => context.currentTime >= start + 9.4, "No recovery window");
+				video.dispatchEvent(new Event("waiting"));
+			}
 			await until(() => context.currentTime >= start + to, "No boundary PCM");
 			const pcm = await boundaryOutput.read(start + from);
 			const first = matchWaveform(samples, pcm.slice(0, 512), from, context.sampleRate);
@@ -632,7 +636,23 @@ export async function checkDelayedNativeStartup(modules, explicitPause, pauseMs,
 			if (!first || !last) throw Error("Missing PCM on either side of the prefix end");
 			let silentFrames = 0;
 			for (let i = 0; i + 128 <= pcm.length; i += 128) if (pcm.subarray(i, i + 128).every((v) => v === 0)) silentFrames += 128;
+			// Compare every rendered block with the reference, including the
+			// handoff itself. Endpoint offsets alone can hide a short repeated run.
+			let lowCorrelationBlocks = 0;
+			if (periodic) {
+				for (let i = 0; i + 128 <= pcm.length; i += 128) {
+					let xx = 0, yy = 0, xy = 0;
+					for (let j = 0; j < 128; j++) {
+						const x = pcm[i + j], y = samples[first.at + i + j];
+						xx += x * x;
+						yy += y * y;
+						xy += x * y;
+					}
+					if (!(xx > 0 && yy > 0 && xy >= .99 * Math.sqrt(xx * yy))) lowCorrelationBlocks++;
+				}
+			}
 			continuity = {
+				lowCorrelationBlocks,
 				seeks,
 				lastSeconds: last.at / context.sampleRate,
 				silentFrames,

@@ -1426,6 +1426,130 @@ for (const action of [
 		}
 	});
 }
+for (const variation of [
+	"continuous",
+	"no anchor",
+	"bad correction",
+	"one cycle ahead",
+	"two cycles behind",
+	"quiet native",
+	"early slip",
+	"timer drift",
+	"single clock step",
+	"late callback",
+	"phase shift",
+	"silence",
+	"drift",
+	"waiting",
+	"seek",
+	"pause",
+	"cancel silence",
+	"late normal",
+	"late start",
+	"callback gap"
+]) {
+	test(`proactive recovery preserves verified playback (${variation})`, async () => {
+		await setup(undefined, 48e3, undefined, 9.993);
+		const result = await page.evaluate(async (variation) => {
+			const { model, video, nodes } = harness;
+			const step = 2048 / 48e3;
+			harness.repeatPassage(variation === "no anchor" ? 3 : variation === "bad correction" ? 3.9 : 4.25, variation === "late normal" ? 9 : 9.993);
+			harness.end();
+			harness.next();
+			model.clock = 2.2;
+			harness.feedIdentity();
+			harness.finishSeek();
+			const advance = (amount) => {
+				model.clock += amount;
+				model.mediaTime += amount;
+			};
+			advance(.4);
+			if (variation === "no anchor") nodes.find((n) => n.kind === "delay").delayTime.value = .38;
+			else harness.feedMatches(variation === "bad correction" ? .364 : .38, 1);
+			advance(.4);
+			let offset = variation === "bad correction" ? .016 : 0;
+			if (variation === "late callback") {
+				const player = document.querySelector("#movie_player");
+				Object.assign(player, { getPlayerState: () => {
+					if (model.clock >= 9.993 - .22) advance(.175);
+					return 1;
+				} });
+			}
+			let interrupted = false;
+			while (model.clock < 9.91 && !harness.snapshot().pendingNativeOpen) {
+				const disturb = !interrupted && model.clock > (variation === "early slip" ? 4.32 : 9.45);
+				if (disturb) {
+					interrupted = true;
+					if (variation === "drift") model.mediaTime -= .032;
+					if (variation === "early slip" || variation === "one cycle ahead" || variation === "two cycles behind") {
+						offset = variation === "one cycle ahead" ? .004 : -.008;
+						model.mediaTime += offset;
+					}
+					if (variation === "callback gap") advance(.12);
+				}
+				if (variation !== "late start" || model.clock > 9.4) harness.feedMatches(disturb && variation === "phase shift" ? .002 : disturb && variation === "silence" ? null : offset, 1, model.clock, false, variation === "quiet native" && interrupted ? .25 : 1);
+				if (!harness.snapshot().pendingNativeOpen) advance(step);
+			}
+			const scheduled = harness.snapshot().pendingNativeOpen;
+			const at = model.clock;
+			const event = harness.controller.status();
+			if (variation === "waiting") video.dispatchEvent(new Event("waiting"));
+			if (variation === "seek") video.currentTime = 151;
+			if (variation === "pause") harness.pause();
+			if (variation === "cancel silence") {
+				advance(step);
+				harness.feedMatches(null, 1);
+			}
+			if (variation === "single clock step") {
+				advance(step);
+				model.mediaTime -= 256 / 48e3;
+				harness.feedMatches(0, 1);
+				model.mediaTime += 256 / 48e3;
+			}
+			if (variation === "timer drift") {
+				model.clock += .04;
+				model.mediaTime += .008;
+				const before = model.readinessReads;
+				const deadline = performance.now() + 1e3;
+				while (model.readinessReads === before && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+				if (model.readinessReads === before) throw Error("No readiness poll");
+			}
+			model.clock += .08;
+			return {
+				event,
+				at,
+				scheduled,
+				after: harness.snapshot()
+			};
+		}, variation);
+		const expectSwitch = [
+			"continuous",
+			"late normal",
+			"timer drift",
+			"single clock step",
+			"waiting",
+			"seek",
+			"pause",
+			"cancel silence"
+		].includes(variation);
+		expect(result.scheduled).toBe(expectSwitch);
+		if (variation === "late normal") {
+			expect(result.at).toBeLessThan(9.993 - .22);
+			expect(result.event.proactiveBlocks).toBeUndefined();
+		} else if (expectSwitch) {
+			expect(result.at).toBeGreaterThanOrEqual(9.993 - .22);
+			expect(result.event.proactiveBlocks).toBeGreaterThanOrEqual(19);
+		}
+		if (variation === "seek") {
+			expect(result.after.mediaTime).toBe(151);
+			expect(result.after.status.reason).toBe("external seek");
+		} else {
+			expect(result.after.seeks).toHaveLength(1);
+			expect(result.after.gate).toBe(variation === "continuous" || variation === "single clock step" || variation === "late normal" ? 1 : 0);
+			expect(result.after.pendingNativeOpen).toBe(false);
+		}
+	});
+}
 for (const wrong of [true, "late mismatch"]) {
 	test(`recovery restores the old position when the destination contradicts the prefix (${wrong})`, async () => {
 		await setup();

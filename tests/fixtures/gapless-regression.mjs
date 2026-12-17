@@ -346,7 +346,7 @@ export async function regressionHarness(modules, order = [
 			mixed.copyWithin(1024, 896, 1920);
 			emitBlock(nativeOnly ? prefix : mixed, mixed, model.clock);
 		},
-		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock, reuseBlock = false) {
+		feedMatches(nativeOffset = 0, count = 24, playbackTime = model.clock, reuseBlock = false, nativeGain = 1) {
 			const initialClock = model.clock;
 			for (let i = 0; i < count; i++) {
 				const elapsed = i * (reuseBlock ? interval * .6 : interval);
@@ -354,6 +354,7 @@ export async function regressionHarness(modules, order = [
 				const at = (reuseBlock ? initialClock : model.clock) - .2;
 				const probe = block(at);
 				const native = nativeOffset === null ? new Float32Array(2048) : block(at + nativeOffset);
+				if (nativeGain !== 1) for (let j = 0; j < native.length; j++) native[j] *= nativeGain;
 				emitBlock(probe, native, playbackTime + elapsed);
 			}
 		},
